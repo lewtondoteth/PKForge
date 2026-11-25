@@ -1,0 +1,105 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace PKForge.Gaff.Tests;
+
+public sealed class GaffApiTests
+{
+    [Theory]
+    [InlineData("https://10.0.0.21:4173", true)]
+    [InlineData("https://gaff.example/", true)]
+    [InlineData("https://[::1]:4173", true)]
+    [InlineData("http://gaff.example", false)]
+    [InlineData("https://gaff.example/api", false)]
+    [InlineData("https://user:pass@gaff.example", false)]
+    [InlineData("https://gaff.example/?account=other", false)]
+    [InlineData("https://gaff.example/#fragment", false)]
+    public void AcceptsOnlyHttpsOrigins(string value, bool expected) =>
+        Assert.Equal(expected, GaffApi.TryOrigin(value, out _));
+
+    [Fact]
+    public async Task UsesAnIsolatedSessionAndReadsVaultDetailsOverValidatedHttps()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName("localhost");
+        request.CertificateExtensions.Add(names.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+
+        var pokemonId = Guid.NewGuid();
+        var boxId = Guid.NewGuid();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.UseHttps(cert)));
+        await using var server = builder.Build();
+        server.MapPost("/api/account/login", (HttpContext ctx, GaffLogin login) =>
+        {
+            if (login.Username == "redirect") return Results.Redirect("/api/account/redirected", preserveMethod: true);
+            if (login.Password != "test-password") return Results.Unauthorized();
+            ctx.Response.Cookies.Append("pokemon-gaff.session", login.Username, new CookieOptions
+            {
+                Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict,
+            });
+            return Results.Ok(new { login.Username });
+        });
+        server.MapPost("/api/account/redirected", () => Results.Ok(new { username = "unexpected" }));
+        server.MapPost("/api/account/logout", (HttpContext ctx, GaffLogout input) =>
+        {
+            if (!input.Confirm) return Results.BadRequest();
+            ctx.Response.Cookies.Delete("pokemon-gaff.session", new CookieOptions { Secure = true, Path = "/" });
+            return Results.NoContent();
+        });
+        server.MapGet("/api/boxes", (HttpContext ctx) => ctx.Request.Cookies["pokemon-gaff.session"] switch
+        {
+            "alice" => Results.Ok(new[] { new GaffBox(boxId, "Box 1", 4,
+                [null, new(pokemonId, "Pikachu", 21, true, "Sparky", 25, false, false)]) }),
+            "bob" => Results.Ok(Array.Empty<GaffBox>()),
+            _ => Results.Unauthorized(),
+        });
+        server.MapGet("/api/collection/pokemon/{id:guid}", (HttpContext ctx, Guid id) =>
+            ctx.Request.Cookies["pokemon-gaff.session"] == "alice" && id == pokemonId
+                ? Results.Ok(new GaffSummary(id, "Pikachu", "Sparky",
+                    new("Normal", "Emerald", "Jolly", "Static", ["Electric"], ["Thunder Shock"], [46, 31, 22, 47, 28, 23])))
+                : Results.NotFound());
+        await server.StartAsync();
+        var origin = new UriBuilder(server.Urls.Single()) { Host = "localhost" }.Uri;
+
+        using var alice = new GaffApi(origin, cert);
+        using var bob = new GaffApi(origin, cert);
+        using var untrusted = new GaffApi(origin);
+        using var mismatched = new GaffApi(new Uri(server.Urls.Single()), cert);
+
+        Assert.Null((await Assert.ThrowsAsync<HttpRequestException>(untrusted.GetBoxesAsync)).StatusCode);
+        Assert.Null((await Assert.ThrowsAsync<HttpRequestException>(mismatched.GetBoxesAsync)).StatusCode);
+        Assert.Equal(HttpStatusCode.TemporaryRedirect,
+            (await Assert.ThrowsAsync<HttpRequestException>(() => alice.SignInAsync("redirect", "test-password"))).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await Assert.ThrowsAsync<HttpRequestException>(() => alice.SignInAsync("alice", "incorrect"))).StatusCode);
+        Assert.Equal("alice", await alice.SignInAsync("alice", "test-password"));
+        var box = Assert.Single(await alice.GetBoxesAsync());
+        Assert.Equal((boxId, 4L), (box.Id, box.Revision));
+        Assert.Null(box.Slots[0]);
+        Assert.Equal(pokemonId, box.Slots[1]?.Id);
+        var summary = Assert.IsType<GaffSummary>(await alice.GetSummaryAsync(pokemonId));
+        var details = Assert.IsType<GaffDetails>(summary.Details);
+        Assert.Equal("Electric", Assert.Single(details.Types));
+        Assert.Equal(6, details.Stats.Length);
+
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await Assert.ThrowsAsync<HttpRequestException>(bob.GetBoxesAsync)).StatusCode);
+        Assert.Equal("bob", await bob.SignInAsync("bob", "test-password"));
+        Assert.Empty(await bob.GetBoxesAsync());
+        Assert.Null(await bob.GetSummaryAsync(pokemonId));
+        await alice.SignOutAsync();
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await Assert.ThrowsAsync<HttpRequestException>(alice.GetBoxesAsync)).StatusCode);
+    }
+}
