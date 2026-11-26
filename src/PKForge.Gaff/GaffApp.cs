@@ -13,6 +13,7 @@ public sealed class GaffApp : Application
 
 internal sealed class VaultPage : ContentPage
 {
+    private const string SessionKey = "gaff.session.v1";
     private const string OriginPreference = "gaff.origin";
     private static readonly Assembly AppAssembly = typeof(VaultPage).Assembly;
     private static readonly string? ConfiguredOrigin = AppAssembly.GetCustomAttributes<AssemblyMetadataAttribute>()
@@ -47,10 +48,14 @@ internal sealed class VaultPage : ContentPage
     private readonly Grid vault;
     private readonly GaffTransferJournal transfers = new(Path.Combine(FileSystem.AppDataDirectory, "gaff-transfer"));
     private readonly ActivityIndicator loading = new() { IsVisible = false };
+    private readonly GaffSessionCache cache = new(Path.Combine(FileSystem.AppDataDirectory, "gaff-vault.cache"));
+    private GaffSavedSession? savedSession;
+    private bool offline;
     private GaffApi? api;
     private Uri? activeOrigin;
     private GaffBox[] boxes = [];
     private bool busy;
+    private bool rememberSession;
 
     public VaultPage()
     {
@@ -59,7 +64,14 @@ internal sealed class VaultPage : ContentPage
         var signIn = new Button { Text = "Sign in" };
         signIn.Clicked += async (_, _) => await RunAsync(SignInAsync);
         password.Completed += async (_, _) => await RunAsync(SignInAsync);
-        login = new VerticalStackLayout { Spacing = 8, Children = { server, username, password, signIn } };
+        var remembered = new Switch();
+        remembered.Toggled += (_, args) => rememberSession = args.Value;
+        var persistence = new HorizontalStackLayout
+        {
+            Spacing = 8, Children = { remembered, new Label { Text = "Keep me signed in on this device",
+                VerticalOptions = LayoutOptions.Center } },
+        };
+        login = new VerticalStackLayout { Spacing = 8, Children = { server, username, password, persistence, signIn } };
 
         var refresh = new Button { Text = "Refresh" };
         refresh.Clicked += async (_, _) => await RunAsync(RefreshAsync);
@@ -105,6 +117,50 @@ internal sealed class VaultPage : ContentPage
         layout.Add(vault, 0, 2);
         layout.Add(new Label { Text = "Android preview based on the PKForge project", FontSize = 12 }, 0, 3);
         Content = layout;
+        Loaded += RestoreOnLoad;
+    }
+
+    private async void RestoreOnLoad(object? sender, EventArgs args)
+    {
+        Loaded -= RestoreOnLoad;
+        await RunAsync(RestoreSessionAsync);
+    }
+
+    private async Task RestoreSessionAsync()
+    {
+        if (!GaffApi.TryOrigin(server.Text, out var origin) || origin is null) return;
+        GaffSavedSession? session;
+        try
+        {
+            var stored = await SecureStorage.Default.GetAsync(SessionKey);
+            if (stored is null) return;
+            session = JsonSerializer.Deserialize(stored, GaffJson.Default.GaffSavedSession);
+            if (session?.Matches(origin) != true)
+            {
+                ClearSavedSession();
+                return;
+            }
+        }
+        catch (Exception error) when (error is JsonException or CryptographicException or Java.Lang.Exception)
+        {
+            ClearSavedSession();
+            return;
+        }
+        using var root = ReadRoot(origin);
+        var connection = new GaffApi(origin, root);
+        try
+        {
+            connection.RestoreTicket(session.Ticket);
+        }
+        catch
+        {
+            connection.Dispose();
+            ClearSavedSession();
+            throw;
+        }
+        savedSession = session;
+        ShowSession(connection, origin, session.Account);
+        await RefreshAsync();
     }
 
     private async Task RunAsync(Func<Task> operation)
@@ -185,7 +241,7 @@ internal sealed class VaultPage : ContentPage
         {
             var secret = password.Text;
             password.Text = "";
-            account.Text = await connection.SignInAsync(name, secret);
+            account.Text = await connection.SignInAsync(name, secret, rememberSession);
             // Fetch with the new cookie before showing any account data.
             boxes = await connection.GetBoxesAsync();
         }
@@ -194,8 +250,18 @@ internal sealed class VaultPage : ContentPage
             connection.Dispose();
             throw;
         }
+        ClearSavedSession();
+        if (rememberSession && connection.GetTicket() is { IsUsable: true } ticket)
+            savedSession = new(origin.GetLeftPart(UriPartial.Authority), account.Text, ticket, RandomNumberGenerator.GetBytes(32));
+        ShowSession(connection, origin, account.Text);
+        await SaveSnapshotAsync();
+    }
+
+    private void ShowSession(GaffApi connection, Uri origin, string accountName)
+    {
         api = connection;
         activeOrigin = origin;
+        account.Text = accountName;
         Preferences.Default.Set(OriginPreference, origin.GetLeftPart(UriPartial.Authority));
         username.Text = "";
         loginScroll.IsVisible = false;
@@ -218,8 +284,60 @@ internal sealed class VaultPage : ContentPage
         if (api is null) return;
         Guid? selected = boxPicker.SelectedIndex >= 0 && boxPicker.SelectedIndex < boxes.Length
             ? boxes[boxPicker.SelectedIndex].Id : null;
-        boxes = await api.GetBoxesAsync();
+        try
+        {
+            if (await api.GetAccountAsync() != account.Text)
+            {
+                ResetSession();
+                status.Text = "The server returned a different account. Sign in again.";
+                return;
+            }
+            boxes = await api.GetBoxesAsync();
+            offline = false;
+            await SaveSnapshotAsync();
+        }
+        catch (Exception error) when (savedSession is not null &&
+            (error is HttpRequestException { StatusCode: null } or OperationCanceledException))
+        {
+            var snapshot = await cache.ReadAsync(savedSession);
+            boxes = snapshot ?? [];
+            offline = true;
+            status.Text = snapshot is null ? "Offline. Connect to load your Vault." : "Offline · last synced Vault";
+        }
         BindBoxes(selected);
+    }
+
+    private async Task SaveSnapshotAsync()
+    {
+        if (savedSession is null || api?.GetTicket() is not { IsUsable: true } ticket) return;
+        savedSession = savedSession with { Ticket = ticket };
+        try
+        {
+            await SecureStorage.Default.SetAsync(SessionKey,
+                JsonSerializer.Serialize(savedSession, GaffJson.Default.GaffSavedSession));
+            await cache.WriteAsync(savedSession, boxes);
+        }
+        catch (Exception error) when (error is IOException or CryptographicException or Java.Lang.Exception)
+        {
+            ClearSavedSession();
+            status.Text = "Vault loaded. Android could not save this session for offline viewing.";
+        }
+    }
+
+    private void ClearSavedSession()
+    {
+        savedSession = null;
+        try { SecureStorage.Default.Remove(SessionKey); }
+        catch (Exception error) when (error is CryptographicException or Java.Lang.Exception) { }
+        try { cache.Delete(); }
+        catch (IOException) { }
+    }
+
+    private bool RequireOnline()
+    {
+        if (!offline) return true;
+        status.Text = "Offline · refresh the Vault before continuing.";
+        return false;
     }
 
     private void BindBoxes(Guid? selected = null)
@@ -242,6 +360,13 @@ internal sealed class VaultPage : ContentPage
     private async Task InspectAsync(GaffPokemon pokemon)
     {
         if (api is null) return;
+        if (offline)
+        {
+            status.Text = "Offline · last synced Vault";
+            await DisplayAlertAsync(pokemon.Nickname ?? pokemon.Name,
+                $"Level {pokemon.Level}" + (pokemon.Shiny ? " · Shiny" : ""), "Close");
+            return;
+        }
         var summary = await api.GetSummaryAsync(pokemon.Id);
         if (summary is null)
         {
@@ -297,7 +422,7 @@ internal sealed class VaultPage : ContentPage
 
     private async Task TransferAsync()
     {
-        if (api is null || activeOrigin is null) return;
+        if (api is null || activeOrigin is null || !RequireOnline()) return;
         var origin = activeOrigin.GetLeftPart(UriPartial.Authority);
         if (transfers.Exists)
         {
@@ -377,6 +502,7 @@ internal sealed class VaultPage : ContentPage
 
     private async Task ExportBackupAsync()
     {
+        if (!RequireOnline()) return;
         if (!transfers.Exists || activeOrigin is null)
         {
             status.Text = "There is no pending transfer.";
@@ -447,6 +573,8 @@ internal sealed class VaultPage : ContentPage
 
     private void ResetSession()
     {
+        ClearSavedSession();
+        offline = false;
         api?.Dispose();
         api = null;
         activeOrigin = null;

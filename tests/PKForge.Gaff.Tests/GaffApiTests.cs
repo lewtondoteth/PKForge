@@ -47,9 +47,13 @@ public sealed class GaffApiTests
             ctx.Response.Cookies.Append("pokemon-gaff.session", login.Username, new CookieOptions
             {
                 Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict,
+                Expires = login.RememberMe ? DateTimeOffset.UtcNow.AddDays(30) : null,
             });
             return Results.Ok(new { login.Username });
         });
+        server.MapGet("/api/account", (HttpContext ctx) =>
+            ctx.Request.Cookies["pokemon-gaff.session"] is { } name
+                ? Results.Ok(new { username = name }) : Results.Unauthorized());
         server.MapPost("/api/account/redirected", () => Results.Ok(new { username = "unexpected" }));
         server.MapPost("/api/account/logout", (HttpContext ctx, GaffLogout input) =>
         {
@@ -113,7 +117,11 @@ public sealed class GaffApiTests
             (await Assert.ThrowsAsync<HttpRequestException>(() => alice.SignInAsync("redirect", "test-password"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await Assert.ThrowsAsync<HttpRequestException>(() => alice.SignInAsync("alice", "incorrect"))).StatusCode);
-        Assert.Equal("alice", await alice.SignInAsync("alice", "test-password"));
+        Assert.Equal("alice", await alice.SignInAsync("alice", "test-password", rememberMe: true));
+        var ticket = Assert.IsType<GaffSessionTicket>(alice.GetTicket());
+        using var restored = new GaffApi(origin, cert);
+        restored.RestoreTicket(ticket);
+        Assert.Equal("alice", await restored.GetAccountAsync());
         var box = Assert.Single(await alice.GetBoxesAsync());
         Assert.Equal((boxId, 4L), (box.Id, box.Revision));
         Assert.Null(box.Slots[0]);
@@ -126,6 +134,7 @@ public sealed class GaffApiTests
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await Assert.ThrowsAsync<HttpRequestException>(bob.GetBoxesAsync)).StatusCode);
         Assert.Equal("bob", await bob.SignInAsync("bob", "test-password"));
+        Assert.Null(bob.GetTicket());
         Assert.Empty(await bob.GetBoxesAsync());
         Assert.Null(await bob.GetSummaryAsync(pokemonId));
         var inspection = await alice.InspectSaveAsync(nativeBytes);

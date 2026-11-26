@@ -12,7 +12,9 @@ namespace PKForge.Gaff;
 
 internal sealed class GaffApi : IDisposable
 {
+    private const string SessionCookie = "pokemon-gaff.session";
     private readonly HttpClient http;
+    private readonly CookieContainer cookies = new();
     private readonly IDisposable? trustedRoot;
 
     public GaffApi(Uri origin, X509Certificate2? root = null)
@@ -24,7 +26,7 @@ internal sealed class GaffApi : IDisposable
         var handler = new Xamarin.Android.Net.AndroidMessageHandler
         {
             AllowAutoRedirect = false,
-            CookieContainer = new CookieContainer(),
+            CookieContainer = cookies,
             UseCookies = true,
         };
         if (root is not null)
@@ -41,7 +43,7 @@ internal sealed class GaffApi : IDisposable
         var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
-            CookieContainer = new CookieContainer(),
+            CookieContainer = cookies,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         };
         if (root is not null)
@@ -70,12 +72,36 @@ internal sealed class GaffApi : IDisposable
         return true;
     }
 
-    public async Task<string> SignInAsync(string username, string password)
+    public async Task<string> SignInAsync(string username, string password, bool rememberMe = false)
     {
-        using var response = await http.PostAsJsonAsync("/api/account/login", new GaffLogin(username, password),
+        using var response = await http.PostAsJsonAsync("/api/account/login", new GaffLogin(username, password, rememberMe),
             GaffJson.Default.GaffLogin);
         var account = await ReadAsync(response, GaffJson.Default.GaffAccount);
         return account.Username;
+    }
+
+    public async Task<string> GetAccountAsync()
+    {
+        using var response = await http.GetAsync("/api/account");
+        return (await ReadAsync(response, GaffJson.Default.GaffAccount)).Username;
+    }
+
+    public GaffSessionTicket? GetTicket()
+    {
+        var cookie = cookies.GetCookies(http.BaseAddress!)[SessionCookie];
+        return cookie is { Secure: true, HttpOnly: true } && cookie.Expires > DateTime.Now
+            ? new(cookie.Value, new DateTimeOffset(cookie.Expires.ToUniversalTime())) : null;
+    }
+
+    public void RestoreTicket(GaffSessionTicket ticket)
+    {
+        if (!ticket.IsUsable) throw new InvalidDataException("The saved session has expired.");
+        cookies.Add(http.BaseAddress!, new Cookie(SessionCookie, ticket.Value, "/")
+        {
+            Expires = ticket.Expires.UtcDateTime,
+            Secure = true,
+            HttpOnly = true,
+        });
     }
 
     public async Task SignOutAsync()
@@ -212,7 +238,12 @@ internal sealed class GaffApi : IDisposable
     }
 }
 
-internal sealed record GaffLogin(string Username, string Password);
+internal sealed record GaffLogin(string Username, string Password, bool RememberMe);
+internal sealed record GaffSessionTicket(string Value, DateTimeOffset Expires)
+{
+    public bool IsUsable => Expires > DateTimeOffset.UtcNow && Value is { Length: > 0 and <= 3800 } &&
+        Value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
+}
 internal sealed record GaffLogout(bool Confirm);
 internal sealed record GaffAccount(string Username);
 internal sealed record GaffBox(Guid Id, string Name, long Revision, GaffPokemon?[] Slots);
@@ -250,6 +281,7 @@ internal sealed record GaffWalkerStart(string Action, long Revision, Guid Reques
 [JsonSerializable(typeof(GaffPartnerAction))]
 [JsonSerializable(typeof(GaffPendingTransfer))]
 [JsonSerializable(typeof(GaffLogin))]
+[JsonSerializable(typeof(GaffSavedSession))]
 [JsonSerializable(typeof(GaffLogout))]
 [JsonSerializable(typeof(GaffAccount))]
 [JsonSerializable(typeof(GaffBox[]))]

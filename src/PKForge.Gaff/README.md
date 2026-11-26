@@ -2,7 +2,7 @@
 
 Open the native vault with a Pokémon Gaff account. Pick a box, refresh it from the server, and tap a Pokémon for its form, origin, nature, ability, types, moves and stats when available. Use **Transfer save** to batch deposits or withdrawals between a writable Android document and the server Vault. Companion actions can assign a partner, invite a resident, or start a clock-based stroll. Open the Gaff website for the full companion games, Adventures, Rewards, Secret Gifts and the Randomizer. The website uses its own browser session.
 
-The preview uses package ID `app.pokemongaff.preview` and installs alongside both PKForge and the existing Gaff Android app. Sign-in cookies and vault data stay in memory. Only the last successful server origin is remembered. The app requires HTTPS, validates hostnames and certificates, and refuses API redirects.
+The preview uses package ID `app.pokemongaff.preview` and installs alongside both PKForge and the existing Gaff Android app. The app requires HTTPS, validates hostnames and certificates, and refuses API redirects. Enable **Keep me signed in on this device** to reopen the last synced Vault offline. Android secure storage holds the renewable session ticket and the key for the encrypted snapshot. The app binds the snapshot to the server origin and account, clears it on sign-out or session rejection, and requires a successful refresh before offline users can resume transfers or companion actions.
 
 ### Transfer recovery
 
