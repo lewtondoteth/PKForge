@@ -10,15 +10,17 @@ internal sealed record GaffSavedSession(string Origin, string Account, GaffSessi
         !string.IsNullOrEmpty(Account) && Ticket?.IsUsable == true && Key is { Length: 32 };
 }
 
+internal sealed record GaffOfflineSnapshot(GaffBox[] Boxes, GaffParkState? Park = null, GaffWalkerState? Walker = null);
+
 internal sealed class GaffSessionCache(string path)
 {
     private const int NonceSize = 12;
     private const int TagSize = 16;
     private const int Limit = 4 * 1024 * 1024;
 
-    public async Task WriteAsync(GaffSavedSession session, GaffBox[] boxes)
+    public async Task WriteAsync(GaffSavedSession session, GaffOfflineSnapshot snapshot)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(boxes, GaffJson.Default.GaffBoxArray);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, GaffJson.Default.GaffOfflineSnapshot);
         if (bytes.Length > Limit) return;
         var blob = new byte[NonceSize + TagSize + bytes.Length];
         RandomNumberGenerator.Fill(blob.AsSpan(0, NonceSize));
@@ -37,7 +39,7 @@ internal sealed class GaffSessionCache(string path)
         }
     }
 
-    public async Task<GaffBox[]?> ReadAsync(GaffSavedSession session)
+    public async Task<GaffOfflineSnapshot?> ReadAsync(GaffSavedSession session)
     {
         if (!session.Ticket.IsUsable) return null;
         try
@@ -49,7 +51,9 @@ internal sealed class GaffSessionCache(string path)
             using var cipher = new AesGcm(session.Key, TagSize);
             cipher.Decrypt(blob.AsSpan(0, NonceSize), blob.AsSpan(NonceSize + TagSize),
                 blob.AsSpan(NonceSize, TagSize), bytes, Scope(session));
-            return JsonSerializer.Deserialize(bytes, GaffJson.Default.GaffBoxArray);
+            if (bytes.Length > 0 && bytes[0] == (byte)'[')
+                return new(JsonSerializer.Deserialize(bytes, GaffJson.Default.GaffBoxArray) ?? []);
+            return JsonSerializer.Deserialize(bytes, GaffJson.Default.GaffOfflineSnapshot);
         }
         catch (Exception error) when (error is IOException or CryptographicException or JsonException)
         {

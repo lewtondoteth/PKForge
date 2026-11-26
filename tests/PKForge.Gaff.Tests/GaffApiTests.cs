@@ -73,6 +73,32 @@ public sealed class GaffApiTests
                 ? Results.Ok(new GaffSummary(id, "Pikachu", "Sparky",
                     new("Normal", "Emerald", "Jolly", "Static", ["Electric"], ["Thunder Shock"], [46, 31, 22, 47, 28, 23])))
                 : Results.NotFound());
+        Guid? parkRequestId = null;
+        var park = new GaffParkState(11, 30, [pokemonId], "Night", null,
+            [new(pokemonId.ToString(), "Pikachu", "sleeping", "Happy", "Friendly", 4, true),
+                new("wild-visitor", "Pidgey", "visiting", "Happy", "Bold", 0, false)], ["Cheri", "Aspear"]);
+        server.MapGet("/api/pokepark", (HttpContext ctx) => ctx.Request.Cookies["pokemon-gaff.session"] == "alice"
+            ? Results.Ok(park) : Results.Unauthorized());
+        server.MapPost("/api/pokepark/actions", (HttpContext ctx, GaffParkCare action) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
+            Assert.Equal((11L, "feed", pokemonId, 1), (action.Revision, action.Action, action.PokemonId, action.Berry!.Value));
+            if (parkRequestId is null)
+            {
+                parkRequestId = action.RequestId;
+                return Results.StatusCode(503);
+            }
+            Assert.Equal(parkRequestId, action.RequestId);
+            return Results.Ok(park with { Revision = 12, Message = "Fed Aspear." });
+        });
+        server.MapPost("/api/pokewalker/actions", (HttpContext ctx, GaffWalkerAction action) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
+            Assert.Equal((3L, "search", 2), (action.Revision, action.Action, action.Choice!.Value));
+            Assert.NotEqual(Guid.Empty, action.RequestId);
+            return Results.Ok(new GaffWalkerState(4, new("Pikachu", 100, null, 0), [], 20, 10, 3, 4, 6, null,
+                null, [], "Caught Nidoran."));
+        });
         var nativeBytes = Enumerable.Repeat((byte)0xff, GaffSave.Maximum).ToArray();
         var patchedBytes = (byte[])nativeBytes.Clone();
         patchedBytes[0] = 0;
@@ -137,6 +163,11 @@ public sealed class GaffApiTests
         Assert.Null(bob.GetTicket());
         Assert.Empty(await bob.GetBoxesAsync());
         Assert.Null(await bob.GetSummaryAsync(pokemonId));
+        Assert.Equal("wild-visitor", (await alice.GetParkAsync()).Actors[1].Id);
+        Assert.Equal("Fed Aspear.", (await alice.CareAsync(11, pokemonId, "feed", 1)).Message);
+        Assert.Equal("Caught Nidoran.", (await alice.WalkerActionAsync(3, "search", 2)).Message);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await Assert.ThrowsAsync<HttpRequestException>(() => bob.WalkerActionAsync(3, "search", 2))).StatusCode);
         var inspection = await alice.InspectSaveAsync(nativeBytes);
         Assert.Equal("Black", inspection.Game);
         var scratch = Directory.CreateTempSubdirectory("gaff-native-tests.");

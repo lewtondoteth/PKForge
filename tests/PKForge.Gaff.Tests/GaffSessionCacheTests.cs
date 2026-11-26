@@ -18,10 +18,13 @@ public sealed class GaffSessionCacheTests
             var path = Path.Combine(temp.FullName, "vault");
             var cache = new GaffSessionCache(path);
             var id = Guid.NewGuid();
-            await cache.WriteAsync(session, [new(id, "Private Pokémon", 1, [])]);
+            await cache.WriteAsync(session, new([new(id, "Private Pokémon", 1, [])],
+                new(11, 30, [id], "Night", null, [], [])));
             Assert.True(session.Matches(origin));
             Assert.False(session.Matches(new Uri("https://gaff.example")));
-            Assert.Equal(id, Assert.Single((await cache.ReadAsync(session))!).Id);
+            var snapshot = Assert.IsType<GaffOfflineSnapshot>(await cache.ReadAsync(session));
+            Assert.Equal(id, Assert.Single(snapshot.Boxes).Id);
+            Assert.Equal("Night", snapshot.Park?.Phase);
             Assert.Null(await cache.ReadAsync(session with { Account = "bob" }));
             Assert.Null(await cache.ReadAsync(session with { Origin = "https://other.example" }));
             Assert.Null(await cache.ReadAsync(session with { Key = RandomNumberGenerator.GetBytes(32) }));

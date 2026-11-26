@@ -55,6 +55,8 @@ internal sealed class VaultPage : ContentPage
     private GaffApi? api;
     private Uri? activeOrigin;
     private GaffBox[] boxes = [];
+    private GaffParkState? parkSnapshot;
+    private GaffWalkerState? walkerSnapshot;
     private bool busy;
     private bool rememberSession;
 
@@ -84,9 +86,13 @@ internal sealed class VaultPage : ContentPage
         backup.Clicked += async (_, _) => await RunAsync(ExportBackupAsync);
         var openWeb = new Button { Text = "Open Gaff website" };
         openWeb.Clicked += async (_, _) => await RunAsync(OpenWebsiteAsync);
+        var park = new Button { Text = "Poképark" };
+        park.Clicked += async (_, _) => await RunAsync(ParkAsync);
+        var walker = new Button { Text = "Pokéwalker" };
+        walker.Clicked += async (_, _) => await RunAsync(WalkerAsync);
         var controls = new FlexLayout
         {
-            Wrap = Microsoft.Maui.Layouts.FlexWrap.Wrap, Children = { refresh, transfer, backup, openWeb, signOut },
+            Wrap = Microsoft.Maui.Layouts.FlexWrap.Wrap, Children = { refresh, transfer, park, walker, backup, openWeb, signOut },
         };
         var boxHeader = new VerticalStackLayout { Spacing = 8, Children = { account, controls, boxPicker } };
         vault = new Grid
@@ -160,6 +166,9 @@ internal sealed class VaultPage : ContentPage
             throw;
         }
         savedSession = session;
+        var snapshot = await cache.ReadAsync(session);
+        parkSnapshot = snapshot?.Park;
+        walkerSnapshot = snapshot?.Walker;
         ShowSession(connection, origin, session.Account);
         await RefreshAsync();
     }
@@ -181,6 +190,10 @@ internal sealed class VaultPage : ContentPage
         {
             status.Text = api is null ? "Check your username and password." : "Session expired. Sign in again.";
             ResetSession();
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
+        {
+            status.Text = "Gaff changed on another device. Reopen this screen and try again.";
         }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.TooManyRequests)
         {
@@ -301,7 +314,9 @@ internal sealed class VaultPage : ContentPage
             (error is HttpRequestException { StatusCode: null } or OperationCanceledException))
         {
             var snapshot = await cache.ReadAsync(savedSession);
-            boxes = snapshot ?? [];
+            boxes = snapshot?.Boxes ?? [];
+            parkSnapshot = snapshot?.Park;
+            walkerSnapshot = snapshot?.Walker;
             offline = true;
             status.Text = snapshot is null ? "Offline. Connect to load your Vault." : "Offline · last synced Vault";
         }
@@ -316,7 +331,7 @@ internal sealed class VaultPage : ContentPage
         {
             await SecureStorage.Default.SetAsync(SessionKey,
                 JsonSerializer.Serialize(savedSession, GaffJson.Default.GaffSavedSession));
-            await cache.WriteAsync(savedSession, boxes);
+            await cache.WriteAsync(savedSession, new(boxes, parkSnapshot, walkerSnapshot));
         }
         catch (Exception error) when (error is IOException or CryptographicException or Java.Lang.Exception)
         {
@@ -419,6 +434,120 @@ internal sealed class VaultPage : ContentPage
                 }
                 break;
         }
+    }
+
+    private async Task ParkAsync()
+    {
+        if (api is null) return;
+        if (offline)
+        {
+            if (parkSnapshot is null)
+                status.Text = "Offline · no synced Poképark snapshot.";
+            else
+                await DisplayAlertAsync("Poképark · last sync", parkSnapshot.Phase + "\n" +
+                    string.Join("\n", parkSnapshot.Actors.Where(actor => actor.Member)
+                        .Select(actor => $"{actor.Name} · {actor.Hearts} hearts · {actor.Mood}")), "Close");
+            return;
+        }
+        var park = await api.GetParkAsync();
+        parkSnapshot = park;
+        await SaveSnapshotAsync();
+        var residents = park.Actors.Where(actor => actor.Member && Guid.TryParse(actor.Id, out _)).ToArray();
+        if (residents.Length == 0)
+        {
+            status.Text = "Invite a Pokémon from its Vault companion actions to start Poképark.";
+            return;
+        }
+
+        var selected = await ChooseAsync(park.Phase is null ? "Poképark" : "Poképark · " + park.Phase,
+            residents.Select((actor, index) => new Choice(index, $"{index + 1}. {actor.Name}")).ToArray());
+        if (selected is not int index) return;
+        var resident = residents[index];
+        var action = await DisplayActionSheetAsync(
+            $"{resident.Name} · {resident.Hearts} hearts · {resident.Personality} · {resident.Mood}", "Close", null,
+            "Pet", "Talk", "Feed a berry", "Let rest");
+        var operation = action switch
+        {
+            "Pet" => "pet",
+            "Talk" => "talk",
+            "Feed a berry" => "feed",
+            "Let rest" => "rest",
+            _ => null,
+        };
+        if (operation is null) return;
+        int? berry = null;
+        if (operation == "feed")
+        {
+            berry = await ChooseAsync("Choose a berry", park.Berries
+                .Select((name, index) => new Choice(index, name)).ToArray());
+            if (berry is null) return;
+        }
+        var result = await api.CareAsync(park.Revision, Guid.Parse(resident.Id), operation, berry);
+        parkSnapshot = result;
+        await SaveSnapshotAsync();
+        status.Text = result.Message ?? resident.Name + " is " + resident.Activity + ".";
+    }
+
+    private async Task WalkerAsync()
+    {
+        if (api is null) return;
+        if (offline)
+        {
+            if (walkerSnapshot is null)
+                status.Text = "Offline · no synced Pokéwalker snapshot.";
+            else
+                await DisplayAlertAsync("Pokéwalker · last sync", $"{walkerSnapshot.Watts:N0} W" + "\n" +
+                    string.Join("\n", walkerSnapshot.History.Select(home => $"{home.Name} · {home.Steps:N0} steps")), "Close");
+            return;
+        }
+        var walker = await api.GetWalkerAsync();
+        walkerSnapshot = walker;
+        await SaveSnapshotAsync();
+        var title = $"Pokéwalker · {walker.Watts:N0} W";
+        if (walker.Walk is not { } walk)
+        {
+            var last = walker.History.FirstOrDefault();
+            status.Text = last is null ? "Choose a Vault Pokémon to start a stroll." :
+                $"{last.Name} came home after {last.Steps:N0} steps.";
+            return;
+        }
+        if (walk.Device is not null)
+        {
+            status.Text = "Open Pokéwalker on the Android installation that started this walk to sync phone steps.";
+            return;
+        }
+        title += $" · {walk.Name} · {walk.Steps:N0} steps";
+        var choices = new List<string> { "Come home" };
+        if (walker.Radar is not null) choices.Add("Search bushes");
+        else if (walker.Dowsing is not null) choices.Add("Search patches");
+        else
+        {
+            if (walker.Watts >= walker.RadarCost) choices.Add("Poké Radar");
+            if (walker.Watts >= walker.DowsingCost) choices.Add("Dowsing");
+        }
+        var selected = await DisplayActionSheetAsync(title, "Close", null, choices.ToArray());
+        int? choice = null;
+        var action = selected switch
+        {
+            "Come home" => "return",
+            "Poké Radar" => "radar",
+            "Dowsing" => "dowsing",
+            "Search bushes" => "search",
+            "Search patches" => "dig",
+            _ => null,
+        };
+        if (action is null) return;
+        if (walker.Radar is { } radar && action == "search")
+            choice = await ChooseAsync("Pick a bush", Enumerable.Range(0, walker.Bushes)
+                .Select(i => new Choice(i, $"Bush {i + 1}" + (i == radar.Bush ? $" · Rustling ({radar.Marks})" : ""))).ToArray());
+        if (walker.Dowsing is { } dowsing && action == "dig")
+            choice = await ChooseAsync($"Choose a patch · {dowsing.TriesLeft} tries left", Enumerable.Range(0, walker.Patches)
+                .Select(i => new Choice(i, $"Patch {i + 1}")).ToArray());
+        if (action is "dig" or "search" && choice is null) return;
+        var result = await api.WalkerActionAsync(walker.Revision, action, choice);
+        walkerSnapshot = result;
+        await SaveSnapshotAsync();
+        status.Text = result.Message ?? "Pokéwalker updated.";
     }
 
     private async Task TransferAsync()
@@ -610,6 +739,8 @@ internal sealed class VaultPage : ContentPage
         api = null;
         activeOrigin = null;
         boxes = [];
+        parkSnapshot = null;
+        walkerSnapshot = null;
         boxPicker.ItemsSource = null;
         list.ItemsSource = null;
         account.Text = "";
