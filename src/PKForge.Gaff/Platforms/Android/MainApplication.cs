@@ -22,15 +22,19 @@ public sealed class MainActivity : MauiAppCompatActivity
     private TaskCompletionSource<AndroidUri?>? pendingDocument;
     private bool createDocument;
 
-    internal Task<AndroidUri?> PickDocumentAsync(bool create = false)
+    internal Task<AndroidUri?> PickDocumentAsync(bool create = false, bool folder = false)
     {
         if (pendingDocument is not null) throw new InvalidOperationException("A document picker is already open.");
         var completion = new TaskCompletionSource<AndroidUri?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pendingDocument = completion;
         createDocument = create;
-        using var request = new Intent(create ? Intent.ActionCreateDocument : Intent.ActionOpenDocument);
-        request.AddCategory(Intent.CategoryOpenable);
-        request.SetType(create ? "application/octet-stream" : "*/*");
+        using var request = new Intent(folder ? Intent.ActionOpenDocumentTree :
+            create ? Intent.ActionCreateDocument : Intent.ActionOpenDocument);
+        if (!folder)
+        {
+            request.AddCategory(Intent.CategoryOpenable);
+            request.SetType(create ? "application/octet-stream" : "*/*");
+        }
         request.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission |
             ActivityFlags.GrantPersistableUriPermission);
         if (create) request.PutExtra(Intent.ExtraTitle, "pokemon-gaff-original.sav");

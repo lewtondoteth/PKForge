@@ -14,6 +14,7 @@ public sealed class GaffApp : Application
 internal sealed class VaultPage : ContentPage
 {
     private const string SessionKey = "gaff.session.v1";
+    private const string SaveFolderPreference = "gaff.save-folder";
     private const string OriginPreference = "gaff.origin";
     private static readonly Assembly AppAssembly = typeof(VaultPage).Assembly;
     private static readonly string? ConfiguredOrigin = AppAssembly.GetCustomAttributes<AssemblyMetadataAttribute>()
@@ -433,8 +434,7 @@ internal sealed class VaultPage : ContentPage
             status.Text = "Transfer verified.";
             return;
         }
-        var activity = Platform.CurrentActivity as MainActivity ?? throw new IOException("Android storage is unavailable.");
-        var document = await activity.PickDocumentAsync();
+        var document = await ChooseSaveAsync();
         if (document is null) return;
         var location = document.ToString() ?? throw new IOException("The save location is invalid.");
         var bytes = await ReadDocumentAsync(location);
@@ -485,6 +485,37 @@ internal sealed class VaultPage : ContentPage
         await transfers.ResumeAsync(api, origin, account.Text, ReadDocumentAsync, WriteDocumentAsync);
         await RefreshAsync();
         status.Text = "Transfer verified.";
+    }
+
+    private async Task<Android.Net.Uri?> ChooseSaveAsync()
+    {
+        var activity = Platform.CurrentActivity as MainActivity ?? throw new IOException("Android storage is unavailable.");
+        using var folder = Android.Net.Uri.Parse(Preferences.Default.Get(SaveFolderPreference, ""));
+        var options = folder?.Scheme == "content"
+            ? new[] { "Browse remembered folder", "Choose a different folder", "Choose one file" }
+            : new[] { "Choose a game folder", "Choose one file" };
+        var source = await DisplayActionSheetAsync("Game saves", "Cancel", null, options);
+        if (source == "Choose one file") return await activity.PickDocumentAsync();
+        Android.Net.Uri? tree;
+        if (source == "Browse remembered folder")
+            tree = folder;
+        else if (source is "Choose a game folder" or "Choose a different folder")
+            tree = await activity.PickDocumentAsync(folder: true);
+        else return null;
+        if (tree is null) return null;
+
+        var resolver = Resolver;
+        var documents = await Task.Run(() => GaffSaveLibrary.Scan(resolver, tree));
+        Preferences.Default.Set(SaveFolderPreference, tree.ToString()!);
+        if (documents.Length == 0)
+        {
+            status.Text = "No writable raw Pokémon save files were found.";
+            return null;
+        }
+
+        var selected = await ChooseAsync("Choose a save", documents.Select((entry, index) =>
+            new Choice(index, entry.Path)).ToArray());
+        return selected is int index ? Android.Net.Uri.Parse(documents[index].Uri) : null;
     }
 
     private sealed record Choice(int Index, string Label);
