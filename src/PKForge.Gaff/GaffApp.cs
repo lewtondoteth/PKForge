@@ -65,8 +65,8 @@ internal sealed class VaultPage : ContentPage
         Title = "Pokémon Gaff";
         server.Text = Preferences.Default.Get(OriginPreference, ConfiguredOrigin ?? "");
         var signIn = new Button { Text = "Sign in" };
-        signIn.Clicked += async (_, _) => await RunAsync(SignInAsync);
-        password.Completed += async (_, _) => await RunAsync(SignInAsync);
+        signIn.Clicked += async (_, _) => { await RunAsync(SignInAsync); await OpenWidgetAsync(); };
+        password.Completed += async (_, _) => { await RunAsync(SignInAsync); await OpenWidgetAsync(); };
         var remembered = new Switch();
         remembered.Toggled += (_, args) => rememberSession = args.Value;
         var persistence = new HorizontalStackLayout
@@ -85,7 +85,7 @@ internal sealed class VaultPage : ContentPage
         var backup = new Button { Text = "Export pending backup" };
         backup.Clicked += async (_, _) => await RunAsync(ExportBackupAsync);
         var openWeb = new Button { Text = "Open Gaff website" };
-        openWeb.Clicked += async (_, _) => await RunAsync(OpenWebsiteAsync);
+        openWeb.Clicked += async (_, _) => await RunAsync(() => OpenWebsiteAsync());
         var park = new Button { Text = "Poképark" };
         park.Clicked += async (_, _) => await RunAsync(ParkAsync);
         var walker = new Button { Text = "Pokéwalker" };
@@ -131,6 +131,38 @@ internal sealed class VaultPage : ContentPage
     {
         Loaded -= RestoreOnLoad;
         await RunAsync(RestoreSessionAsync);
+        await OpenWidgetAsync();
+    }
+
+    internal async Task OpenWidgetAsync()
+    {
+        if (api is null || busy || Platform.CurrentActivity is not MainActivity activity) return;
+        var destination = activity.TakeWidgetDestination();
+        switch (destination)
+        {
+            case "park" or "livePark":
+                await RunAsync(ParkAsync);
+                break;
+            case "walker":
+                await RunAsync(WalkerAsync);
+                break;
+            case "egg":
+                status.Text = "Select an Egg in your Vault to assign it to the widget.";
+                break;
+            case "partner":
+                status.Text = "Select a Pokémon in your Vault to manage your home-screen partner.";
+                break;
+        }
+    }
+
+    internal static async Task<GaffSavedSession?> ReadWidgetSessionAsync()
+    {
+        var configured = Preferences.Default.Get(OriginPreference, ConfiguredOrigin ?? "");
+        if (!GaffApi.TryOrigin(configured, out var origin) || origin is null) return null;
+        var stored = await SecureStorage.Default.GetAsync(SessionKey);
+        if (stored is null) return null;
+        var session = JsonSerializer.Deserialize(stored, GaffJson.Default.GaffSavedSession);
+        return session?.Matches(origin) == true ? session : null;
     }
 
     private async Task RestoreSessionAsync()
@@ -277,13 +309,14 @@ internal sealed class VaultPage : ContentPage
         activeOrigin = origin;
         account.Text = accountName;
         Preferences.Default.Set(OriginPreference, origin.GetLeftPart(UriPartial.Authority));
+        GaffWidgetProvider.SetSession(origin, connection.GetTicket());
         username.Text = "";
         loginScroll.IsVisible = false;
         vault.IsVisible = true;
         BindBoxes();
     }
 
-    private static X509Certificate2? ReadRoot(Uri origin)
+    internal static X509Certificate2? ReadRoot(Uri origin)
     {
         if (!GaffApi.TryOrigin(ConfiguredOrigin, out var configured) || origin != configured)
             return null;
@@ -327,6 +360,7 @@ internal sealed class VaultPage : ContentPage
     {
         if (savedSession is null || api?.GetTicket() is not { IsUsable: true } ticket) return;
         savedSession = savedSession with { Ticket = ticket };
+        GaffWidgetProvider.SetSession(activeOrigin, ticket);
         try
         {
             await SecureStorage.Default.SetAsync(SessionKey,
@@ -403,22 +437,29 @@ internal sealed class VaultPage : ContentPage
         var title = summary.Nickname is { Length: > 0 } nickname ? nickname : summary.Species;
         if (pokemon.IsEgg)
         {
-            await DisplayAlertAsync(title, string.Join("\n", lines), "Close");
+            if (await DisplayAlertAsync(title, string.Join("\n", lines), "Use Egg widget", "Close"))
+            {
+                await api.SetEggWidgetAsync(pokemon.Id);
+                GaffWidgetProvider.Refresh();
+                status.Text = "Egg widget updated.";
+            }
             return;
         }
         if (!await DisplayAlertAsync(title, string.Join("\n", lines), "Companion actions", "Close")) return;
         switch (await DisplayActionSheetAsync(title, "Cancel", null,
-                     "Set as partner", "Invite to Poképark", "Start a stroll"))
+                     "Set as partner", "Invite to Poképark", "Start a walk"))
         {
             case "Set as partner":
                 await api.SetPartnerAsync(pokemon.Id);
+                GaffWidgetProvider.Refresh();
                 status.Text = title + " is your Gaff partner.";
                 break;
             case "Invite to Poképark":
                 status.Text = await api.InviteToParkAsync(pokemon.Id)
                     ? title + " joined Poképark." : title + " is already a resident.";
+                GaffWidgetProvider.Refresh();
                 break;
-            case "Start a stroll":
+            case "Start a walk":
                 var walker = await api.GetWalkerAsync();
                 if (walker.Walk is { } active)
                 {
@@ -429,8 +470,15 @@ internal sealed class VaultPage : ContentPage
                     .Select(course => new Choice(course.Index, course.Name)).ToArray());
                 if (course is { } courseId)
                 {
-                    await api.StartStrollAsync(walker.Revision, pokemon.Id, courseId);
-                    status.Text = title + " started a stroll.";
+                    var mode = GaffStepService.HasCounter()
+                        ? await DisplayActionSheetAsync("Count steps", "Cancel", null, "Use phone steps", "Start a stroll")
+                        : "Start a stroll";
+                    if (mode is not ("Use phone steps" or "Start a stroll")) return;
+                    var sample = mode == "Use phone steps" ? await GaffStepService.SampleAsync(requestPermission: true) : null;
+                    await api.StartWalkAsync(walker.Revision, pokemon.Id, courseId, sample);
+                    GaffWidgetProvider.Refresh();
+                    status.Text = sample is null ? title + " started a stroll." : GaffStepService.Track(true)
+                        ? title + " started a walk." : "Walk started. Reopen Pokéwalker to resume background step tracking.";
                 }
                 break;
         }
@@ -444,14 +492,30 @@ internal sealed class VaultPage : ContentPage
             if (parkSnapshot is null)
                 status.Text = "Offline · no synced Poképark snapshot.";
             else
-                await DisplayAlertAsync("Poképark · last sync", parkSnapshot.Phase + "\n" +
-                    string.Join("\n", parkSnapshot.Actors.Where(actor => actor.Member)
-                        .Select(actor => $"{actor.Name} · {actor.Hearts} hearts · {actor.Mood}")), "Close");
+                await ShowParkJournalAsync(parkSnapshot, offline: true);
             return;
         }
         var park = await api.GetParkAsync();
         parkSnapshot = park;
         await SaveSnapshotAsync();
+        var view = await DisplayActionSheetAsync(park.Phase is null ? "Poképark" : "Poképark · " + park.Phase,
+            "Close", null, "Watch Poképark", "Care for a resident", "Journal and bonds", "Open full Poképark");
+        if (view == "Open full Poképark")
+        {
+            await OpenWebsiteAsync("pokepark");
+            return;
+        }
+        if (view == "Journal and bonds")
+        {
+            await ShowParkJournalAsync(park);
+            return;
+        }
+        if (view == "Watch Poképark")
+        {
+            await Navigation.PushModalAsync(await ParkWatchPage.LoadAsync(api));
+            return;
+        }
+        if (view != "Care for a resident") return;
         var residents = park.Actors.Where(actor => actor.Member && Guid.TryParse(actor.Id, out _)).ToArray();
         if (residents.Length == 0)
         {
@@ -459,13 +523,26 @@ internal sealed class VaultPage : ContentPage
             return;
         }
 
-        var selected = await ChooseAsync(park.Phase is null ? "Poképark" : "Poképark · " + park.Phase,
+        var selected = await ChooseAsync("Residents",
             residents.Select((actor, index) => new Choice(index, $"{index + 1}. {actor.Name}")).ToArray());
         if (selected is not int index) return;
         var resident = residents[index];
         var action = await DisplayActionSheetAsync(
             $"{resident.Name} · {resident.Hearts} hearts · {resident.Personality} · {resident.Mood}", "Close", null,
-            "Pet", "Talk", "Feed a berry", "Let rest");
+            "Pet", "Talk", "Feed a berry", "Let rest", "Brush", "Race", "Remove from Poképark");
+        if (action == "Remove from Poképark")
+        {
+            if (await DisplayAlertAsync("Remove " + resident.Name + "?", "Their care and bonds stay with their Vault record.",
+                    "Remove", "Cancel"))
+                await RecordParkAsync(await api.SetParkRosterAsync(park.Revision,
+                    park.Residents.Where(id => id != Guid.Parse(resident.Id)).ToArray()), "Poképark roster updated.");
+            return;
+        }
+        if (action is "Brush" or "Race")
+        {
+            await PlayParkGameAsync(api, park, resident, action);
+            return;
+        }
         var operation = action switch
         {
             "Pet" => "pet",
@@ -482,10 +559,54 @@ internal sealed class VaultPage : ContentPage
                 .Select((name, index) => new Choice(index, name)).ToArray());
             if (berry is null) return;
         }
-        var result = await api.CareAsync(park.Revision, Guid.Parse(resident.Id), operation, berry);
+        await RecordParkAsync(await api.CareAsync(park.Revision, Guid.Parse(resident.Id), operation, berry),
+            resident.Name + " is " + resident.Activity + ".");
+    }
+
+    private async Task ShowParkJournalAsync(GaffParkState park, bool offline = false)
+    {
+        var residents = park.Actors.Where(actor => actor.Member).ToDictionary(actor => actor.Id);
+        var lines = new List<string> { park.Phase ?? "Poképark" };
+        lines.AddRange(residents.Values.Select(actor => $"{actor.Name} · {actor.Hearts} hearts · {actor.Mood}"));
+        foreach (var bond in park.Relationships ?? [])
+            if (residents.TryGetValue(bond.FirstId, out var first) && residents.TryGetValue(bond.SecondId, out var second))
+                lines.Add($"{first.Name} and {second.Name} · Friendship {bond.Friendship} · Rivalry {bond.Rivalry}");
+        lines.AddRange((park.Journal ?? []).Reverse().Select(entry => entry.Text));
+        await DisplayAlertAsync(offline ? "Poképark journal · last sync" : "Poképark journal", string.Join("\n", lines), "Close");
+    }
+
+    private async Task PlayParkGameAsync(GaffApi connection, GaffParkState park, GaffParkActor resident, string kind)
+    {
+        var pokemonId = Guid.Parse(resident.Id);
+        if (park.Game is null or { Stage: "Over" })
+            park = await connection.CareAsync(park.Revision, pokemonId, "start-game", game: kind);
+        while (park.Game is { Stage: not "Over" } game && game.Kind == kind && game.HostId == resident.Id)
+        {
+            var title = kind == "Brush" ? "Brush " + resident.Name : resident.Name + "'s race";
+            var prompt = kind == "Brush" ? $"Progress {game.Progress:P0}" :
+                game.Stage == "Playing" ? "Cheer to give your racer a short boost." : "The racers are getting ready.";
+            var command = kind == "Brush" ? "Brush" : game.Stage == "Playing" ? "Cheer" : "Check race";
+            if (!await DisplayAlertAsync(title, prompt, command, "Leave game"))
+            {
+                park = await connection.CareAsync(park.Revision, pokemonId, "end-game");
+                break;
+            }
+            park = command switch
+            {
+                "Brush" => await connection.CareAsync(park.Revision, pokemonId, "brush", stroke: 40),
+                "Cheer" => await connection.CareAsync(park.Revision, pokemonId, "cheer"),
+                _ => await connection.GetParkAsync(),
+            };
+        }
+        await RecordParkAsync(park, park.Game?.Result ?? "Poképark updated.");
+    }
+
+    private async Task RecordParkAsync(GaffParkState result, string fallback)
+    {
         parkSnapshot = result;
         await SaveSnapshotAsync();
-        status.Text = result.Message ?? resident.Name + " is " + resident.Activity + ".";
+        GaffWidgetProvider.Refresh();
+        status.Text = result.Message ?? fallback;
     }
 
     private async Task WalkerAsync()
@@ -506,18 +627,23 @@ internal sealed class VaultPage : ContentPage
         var title = $"Pokéwalker · {walker.Watts:N0} W";
         if (walker.Walk is not { } walk)
         {
+            GaffStepService.Track(false);
             var last = walker.History.FirstOrDefault();
             status.Text = last is null ? "Choose a Vault Pokémon to start a stroll." :
                 $"{last.Name} came home after {last.Steps:N0} steps.";
             return;
         }
-        if (walk.Device is not null)
-        {
-            status.Text = "Open Pokéwalker on the Android installation that started this walk to sync phone steps.";
-            return;
-        }
+        var ownWalk = walk.Device == GaffStepService.Device;
+        if (ownWalk) GaffStepService.Track(true);
+        else GaffStepService.Track(false);
         title += $" · {walk.Name} · {walk.Steps:N0} steps";
-        var choices = new List<string> { "Come home" };
+        var choices = new List<string>();
+        if (walk.Device is null || ownWalk) choices.Add("Come home");
+        if (ownWalk)
+        {
+            choices.Add("Sync phone steps");
+            choices.Add("Switch to stroll");
+        }
         if (walker.Radar is not null) choices.Add("Search bushes");
         else if (walker.Dowsing is not null) choices.Add("Search patches");
         else
@@ -525,11 +651,18 @@ internal sealed class VaultPage : ContentPage
             if (walker.Watts >= walker.RadarCost) choices.Add("Poké Radar");
             if (walker.Watts >= walker.DowsingCost) choices.Add("Dowsing");
         }
+        if (choices.Count == 0)
+        {
+            status.Text = "Open Pokéwalker on the Android installation that started this walk to sync phone steps.";
+            return;
+        }
         var selected = await DisplayActionSheetAsync(title, "Close", null, choices.ToArray());
         int? choice = null;
         var action = selected switch
         {
             "Come home" => "return",
+            "Sync phone steps" => "steps",
+            "Switch to stroll" => "stroll",
             "Poké Radar" => "radar",
             "Dowsing" => "dowsing",
             "Search bushes" => "search",
@@ -544,9 +677,20 @@ internal sealed class VaultPage : ContentPage
             choice = await ChooseAsync($"Choose a patch · {dowsing.TriesLeft} tries left", Enumerable.Range(0, walker.Patches)
                 .Select(i => new Choice(i, $"Patch {i + 1}")).ToArray());
         if (action is "dig" or "search" && choice is null) return;
-        var result = await api.WalkerActionAsync(walker.Revision, action, choice);
+        GaffSensorReading? reading = null;
+        if (ownWalk && action is ("steps" or "return" or "stroll"))
+        {
+            try { reading = await GaffStepService.SampleAsync(requestPermission: true); }
+            catch (InvalidOperationException error) when (action is "return" or "stroll")
+            {
+                if (!await DisplayAlertAsync("Use last synced steps?", error.Message, "Continue", "Cancel")) return;
+            }
+        }
+        var result = await api.WalkerActionAsync(walker.Revision, action, choice, reading);
+        if (result.Walk?.Device != GaffStepService.Device) GaffStepService.Track(false);
         walkerSnapshot = result;
         await SaveSnapshotAsync();
+        GaffWidgetProvider.Refresh();
         status.Text = result.Message ?? "Pokéwalker updated.";
     }
 
@@ -560,6 +704,7 @@ internal sealed class VaultPage : ContentPage
                     "Resume", "Cancel")) return;
             await transfers.ResumeAsync(api, origin, account.Text, ReadDocumentAsync, WriteDocumentAsync);
             await RefreshAsync();
+            GaffWidgetProvider.Refresh();
             status.Text = "Transfer verified.";
             return;
         }
@@ -613,6 +758,7 @@ internal sealed class VaultPage : ContentPage
             deposit ? "deposit" : "withdraw", game.Sha256, [.. slots]), bytes);
         await transfers.ResumeAsync(api, origin, account.Text, ReadDocumentAsync, WriteDocumentAsync);
         await RefreshAsync();
+        GaffWidgetProvider.Refresh();
         status.Text = "Transfer verified.";
     }
 
@@ -708,9 +854,11 @@ internal sealed class VaultPage : ContentPage
         catch (Java.IO.IOException error) { throw new IOException("Could not write the save. The backup is available.", error); }
     }
 
-    private async Task OpenWebsiteAsync()
+    private async Task OpenWebsiteAsync(string? companion = null)
     {
-        if (activeOrigin is not null && !await Launcher.Default.TryOpenAsync(activeOrigin))
+        if (activeOrigin is null) return;
+        var destination = companion is null ? activeOrigin : new UriBuilder(activeOrigin) { Query = "companion=" + companion }.Uri;
+        if (!await Launcher.Default.TryOpenAsync(destination))
             status.Text = "Could not open the Gaff website.";
     }
 
@@ -734,6 +882,8 @@ internal sealed class VaultPage : ContentPage
     private void ResetSession()
     {
         ClearSavedSession();
+        GaffWidgetProvider.SetSession(null, null);
+        GaffStepService.Track(false);
         offline = false;
         api?.Dispose();
         api = null;

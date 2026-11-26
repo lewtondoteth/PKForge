@@ -196,12 +196,13 @@ internal sealed class GaffApi : IDisposable
         if (park.Residents.Contains(id)) return false;
         if (park.Residents.Length >= park.ResidentLimit)
             throw new InvalidOperationException("Poképark is full. Manage the roster from the Gaff website.");
-        using var response = await http.PostAsJsonAsync("/api/pokepark/actions",
-            new GaffParkRoster("roster", park.Revision, Guid.NewGuid(), [.. park.Residents, id]),
-            GaffJson.Default.GaffParkRoster);
-        response.EnsureSuccessStatusCode();
+        await SetParkRosterAsync(park.Revision, [.. park.Residents, id]);
         return true;
     }
+
+    public Task<GaffParkState> SetParkRosterAsync(long revision, Guid[] residents) =>
+        SendCompanionAsync("/api/pokepark/actions", new GaffParkRoster("roster", revision, Guid.NewGuid(), residents),
+            GaffJson.Default.GaffParkRoster, GaffJson.Default.GaffParkState);
 
     public async Task<GaffParkState> GetParkAsync()
     {
@@ -209,12 +210,12 @@ internal sealed class GaffApi : IDisposable
         return await ReadAsync(response, GaffJson.Default.GaffParkState);
     }
 
-    public Task<GaffParkState> CareAsync(long revision, Guid pokemonId, string action, int? berry = null) =>
-        SendCompanionAsync("/api/pokepark/actions", new GaffParkCare(action, revision, Guid.NewGuid(), pokemonId, berry),
+    public Task<GaffParkState> CareAsync(long revision, Guid pokemonId, string action, int? berry = null, string? game = null, int? stroke = null) =>
+        SendCompanionAsync("/api/pokepark/actions", new GaffParkCare(action, revision, Guid.NewGuid(), pokemonId, berry, game, stroke),
             GaffJson.Default.GaffParkCare, GaffJson.Default.GaffParkState);
 
-    public Task<GaffWalkerState> WalkerActionAsync(long revision, string action, int? choice = null) =>
-        SendCompanionAsync("/api/pokewalker/actions", new GaffWalkerAction(action, revision, Guid.NewGuid(), choice),
+    public Task<GaffWalkerState> WalkerActionAsync(long revision, string action, int? choice = null, GaffSensorReading? sensor = null) =>
+        SendCompanionAsync("/api/pokewalker/actions", new GaffWalkerAction(action, revision, Guid.NewGuid(), choice, sensor),
             GaffJson.Default.GaffWalkerAction, GaffJson.Default.GaffWalkerState);
 
     private async Task<TState> SendCompanionAsync<TRequest, TState>(string route, TRequest action,
@@ -243,11 +244,40 @@ internal sealed class GaffApi : IDisposable
         return await ReadAsync(response, GaffJson.Default.GaffWalkerState);
     }
 
-    public async Task StartStrollAsync(long revision, Guid pokemonId, int course)
+    public async Task StartWalkAsync(long revision, Guid pokemonId, int course, GaffSensorReading? sensor)
     {
         using var response = await http.PostAsJsonAsync("/api/pokewalker/actions",
-            new GaffWalkerStart("start", revision, Guid.NewGuid(), pokemonId, course),
+            new GaffWalkerStart("start", revision, Guid.NewGuid(), pokemonId, course, sensor),
             GaffJson.Default.GaffWalkerStart);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task<JsonDocument> GetWidgetArtAsync(string kind, string size, bool animate, CancellationToken cancel)
+    {
+        const int limit = 1_048_576;
+        using var response = await http.GetAsync(
+            $"/api/companion-widgets?art={size}&kinds={kind}&animate={animate.ToString().ToLowerInvariant()}&budget=1500000",
+            HttpCompletionOption.ResponseHeadersRead, cancel);
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("Widget art is too large.");
+        await using var source = await response.Content.ReadAsStreamAsync(cancel);
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        while (true)
+        {
+            int count = await source.ReadAsync(buffer, cancel);
+            if (count == 0) break;
+            if (output.Length + count > limit) throw new InvalidDataException("Widget art is too large.");
+            output.Write(buffer, 0, count);
+        }
+        output.Position = 0;
+        return await JsonDocument.ParseAsync(output, cancellationToken: cancel);
+    }
+
+    public async Task SetEggWidgetAsync(Guid pokemon)
+    {
+        using var response = await http.PutAsJsonAsync("/api/companion-widgets/egg", new GaffEggWidget(pokemon),
+            GaffJson.Default.GaffEggWidget);
         response.EnsureSuccessStatusCode();
     }
 
@@ -292,13 +322,18 @@ internal sealed record GaffGamePokemon(string Species, string Nickname, int Leve
 internal sealed record GaffTransferSlot(Guid BoxId, int Position, long Revision, int GameBox, int GamePosition);
 internal sealed record GaffTransferRequest(Guid Id, string Kind, byte[] Save, GaffTransferSlot[] Items);
 internal sealed record GaffPreparedTransfer(Guid Id);
+internal sealed record GaffEggWidget(Guid PokemonId);
 internal sealed record GaffWalkerRevision(long Revision);
 internal sealed record GaffPartnerAction(string Action, long Revision, Guid RequestId, Guid PokemonId);
 
 internal sealed record GaffParkState(long Revision, int ResidentLimit, Guid[] Residents,
-    string? Phase, string? Message, GaffParkActor[] Actors, string[] Berries);
+    string? Phase, string? Message, GaffParkActor[] Actors, string[] Berries,
+    GaffParkJournal[]? Journal = null, GaffParkBond[]? Relationships = null, GaffParkGame? Game = null);
+internal sealed record GaffParkJournal(string Text);
+internal sealed record GaffParkBond(string FirstId, string SecondId, int Friendship, int Rivalry);
+internal sealed record GaffParkGame(string Kind, string HostId, string Stage, float Progress, string? Result);
 internal sealed record GaffParkActor(string Id, string Name, string Activity, string Mood, string Personality, int Hearts, bool Member);
-internal sealed record GaffParkCare(string Action, long Revision, Guid RequestId, Guid PokemonId, int? Berry);
+internal sealed record GaffParkCare(string Action, long Revision, Guid RequestId, Guid PokemonId, int? Berry, string? Game, int? Stroke);
 internal sealed record GaffParkRoster(string Action, long Revision, Guid RequestId, Guid[] Residents);
 internal sealed record GaffWalkerState(long Revision, GaffWalk? Walk, GaffWalkerCourse[] Courses,
     int Watts, int RadarCost, int DowsingCost, int Bushes, int Patches, GaffRadar? Radar, GaffDowsing? Dowsing,
@@ -307,9 +342,10 @@ internal sealed record GaffWalk(string Name, int Steps, Guid? Device, int Course
 internal sealed record GaffRadar(int Bush, int Marks);
 internal sealed record GaffDowsing(int TriesLeft);
 internal sealed record GaffHomecoming(string Name, int Steps, string[] Catches, string[] Items);
-internal sealed record GaffWalkerAction(string Action, long Revision, Guid RequestId, int? Choice);
+internal sealed record GaffWalkerAction(string Action, long Revision, Guid RequestId, int? Choice, GaffSensorReading? Sensor);
+internal sealed record GaffSensorReading(Guid Device, int Boot, long Sample, long Count);
 internal sealed record GaffWalkerCourse(int Index, string Name, bool Unlocked);
-internal sealed record GaffWalkerStart(string Action, long Revision, Guid RequestId, Guid PokemonId, int Course);
+internal sealed record GaffWalkerStart(string Action, long Revision, Guid RequestId, Guid PokemonId, int Course, GaffSensorReading? Sensor);
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(GaffParkState))]
@@ -322,6 +358,7 @@ internal sealed record GaffWalkerStart(string Action, long Revision, Guid Reques
 [JsonSerializable(typeof(GaffTransferRequest))]
 [JsonSerializable(typeof(GaffPreparedTransfer))]
 [JsonSerializable(typeof(GaffWalkerRevision))]
+[JsonSerializable(typeof(GaffEggWidget))]
 [JsonSerializable(typeof(GaffPartnerAction))]
 [JsonSerializable(typeof(GaffPendingTransfer))]
 [JsonSerializable(typeof(GaffLogin))]

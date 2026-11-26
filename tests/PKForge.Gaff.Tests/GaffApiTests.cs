@@ -91,13 +91,36 @@ public sealed class GaffApiTests
             Assert.Equal(parkRequestId, action.RequestId);
             return Results.Ok(park with { Revision = 12, Message = "Fed Aspear." });
         });
+        var nativeDevice = Guid.NewGuid();
         server.MapPost("/api/pokewalker/actions", (HttpContext ctx, GaffWalkerAction action) =>
         {
             if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
-            Assert.Equal((3L, "search", 2), (action.Revision, action.Action, action.Choice!.Value));
             Assert.NotEqual(Guid.Empty, action.RequestId);
+            if (action.Action == "steps")
+            {
+                Assert.Equal(4L, action.Revision);
+                Assert.Equal(new GaffSensorReading(nativeDevice, 2, 6_000_000, 1024), action.Sensor);
+                return Results.Ok(new GaffWalkerState(5, new("Pikachu", 110, nativeDevice, 0), [], 20, 10, 3, 4, 6,
+                    null, null, [], "Synced steps."));
+            }
+            Assert.Equal((3L, "search", 2), (action.Revision, action.Action, action.Choice!.Value));
             return Results.Ok(new GaffWalkerState(4, new("Pikachu", 100, null, 0), [], 20, 10, 3, 4, 6, null,
                 null, [], "Caught Nidoran."));
+        });
+        server.MapGet("/api/companion-widgets", (HttpContext ctx, string art, string kinds, bool animate) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
+            if (kinds == "large") return Results.Text(new string('x', 1_048_577));
+            Assert.Equal("wide", art);
+            Assert.Equal("egg,walker", kinds);
+            Assert.True(animate);
+            return Results.Ok(new { art = new { egg = "still", walker = new[] { "one", "two" } } });
+        });
+        server.MapPut("/api/companion-widgets/egg", (HttpContext ctx, GaffEggWidget egg) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
+            Assert.Equal(pokemonId, egg.PokemonId);
+            return Results.NoContent();
         });
         var nativeBytes = Enumerable.Repeat((byte)0xff, GaffSave.Maximum).ToArray();
         var patchedBytes = (byte[])nativeBytes.Clone();
@@ -166,8 +189,16 @@ public sealed class GaffApiTests
         Assert.Equal("wild-visitor", (await alice.GetParkAsync()).Actors[1].Id);
         Assert.Equal("Fed Aspear.", (await alice.CareAsync(11, pokemonId, "feed", 1)).Message);
         Assert.Equal("Caught Nidoran.", (await alice.WalkerActionAsync(3, "search", 2)).Message);
+        var synced = await alice.WalkerActionAsync(4, "steps", sensor: new(nativeDevice, 2, 6_000_000, 1024));
+        Assert.Equal((nativeDevice, 110), (synced.Walk!.Device!.Value, synced.Walk.Steps));
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await Assert.ThrowsAsync<HttpRequestException>(() => bob.WalkerActionAsync(3, "search", 2))).StatusCode);
+        await alice.SetEggWidgetAsync(pokemonId);
+        using var art = await alice.GetWidgetArtAsync("egg,walker", "wide", true, default);
+        Assert.Equal(2, art.RootElement.GetProperty("art").GetProperty("walker").GetArrayLength());
+        await Assert.ThrowsAsync<InvalidDataException>(() => alice.GetWidgetArtAsync("large", "wide", false, default));
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await Assert.ThrowsAsync<HttpRequestException>(() => bob.GetWidgetArtAsync("egg", "small", false, default))).StatusCode);
         var inspection = await alice.InspectSaveAsync(nativeBytes);
         Assert.Equal("Black", inspection.Game);
         var scratch = Directory.CreateTempSubdirectory("gaff-native-tests.");

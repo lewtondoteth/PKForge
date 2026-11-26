@@ -18,6 +18,24 @@ public sealed class MainApplication(nint handle, JniHandleOwnership ownership) :
         ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density)]
 public sealed class MainActivity : MauiAppCompatActivity
 {
+    internal const string WidgetDestination = "gaff.widget.destination";
+
+    internal string? TakeWidgetDestination()
+    {
+        var destination = Intent?.GetStringExtra(WidgetDestination);
+        Intent?.RemoveExtra(WidgetDestination);
+        return destination;
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        if (intent?.HasExtra(WidgetDestination) != true) return;
+        Intent = intent;
+        if (Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Page is VaultPage page)
+            page.Dispatcher.Dispatch(() => _ = page.OpenWidgetAsync());
+    }
+
     private const int DocumentRequest = 5751;
     private TaskCompletionSource<AndroidUri?>? pendingDocument;
     private bool createDocument;
