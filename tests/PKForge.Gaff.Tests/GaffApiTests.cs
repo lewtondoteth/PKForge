@@ -69,6 +69,36 @@ public sealed class GaffApiTests
                 ? Results.Ok(new GaffSummary(id, "Pikachu", "Sparky",
                     new("Normal", "Emerald", "Jolly", "Static", ["Electric"], ["Thunder Shock"], [46, 31, 22, 47, 28, 23])))
                 : Results.NotFound());
+        var nativeBytes = Enumerable.Repeat((byte)0xff, GaffSave.Maximum).ToArray();
+        var patchedBytes = (byte[])nativeBytes.Clone();
+        patchedBytes[0] = 0;
+        var id = Guid.NewGuid();
+        var preparations = 0;
+        var verification = 0;
+        server.MapPost("/api/save-sessions/inspect", async (HttpContext ctx) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
+            var body = await GaffSave.ReadAsync(ctx.Request.Body);
+            return Results.Ok(new GaffGame("Black", "Trainer", 5, GaffSave.Hash(body),
+                [new("Box 1", new GaffGamePokemon?[30])]));
+        });
+        server.MapPost("/api/transfers/batch", (HttpContext ctx, GaffTransferRequest request) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] != "alice") return Results.Unauthorized();
+            Assert.Equal(id, request.Id);
+            Assert.Equal(nativeBytes, request.Save);
+            Assert.Equal(4L, Assert.Single(request.Items).Revision);
+            Assert.True(ctx.Request.ContentLength < 701_000);
+            preparations++;
+            return Results.Ok(new GaffPreparedTransfer(id));
+        });
+        server.MapGet($"/api/transfers/{id:D}/original", () => Results.File(nativeBytes, "application/octet-stream"));
+        server.MapPost($"/api/transfers/{id:D}/download", () => Results.File(patchedBytes, "application/octet-stream"));
+        server.MapPost($"/api/transfers/{id:D}/verify-linked", async (HttpContext ctx) =>
+        {
+            Assert.Equal(patchedBytes, await GaffSave.ReadAsync(ctx.Request.Body));
+            return ++verification == 1 ? Results.StatusCode(503) : Results.NoContent();
+        });
         await server.StartAsync();
         var origin = new UriBuilder(server.Urls.Single()) { Host = "localhost" }.Uri;
 
@@ -98,6 +128,54 @@ public sealed class GaffApiTests
         Assert.Equal("bob", await bob.SignInAsync("bob", "test-password"));
         Assert.Empty(await bob.GetBoxesAsync());
         Assert.Null(await bob.GetSummaryAsync(pokemonId));
+        var inspection = await alice.InspectSaveAsync(nativeBytes);
+        Assert.Equal("Black", inspection.Game);
+        var scratch = Directory.CreateTempSubdirectory("gaff-native-tests.");
+        try
+        {
+            var journal = new GaffTransferJournal(scratch.FullName);
+            await journal.CreateAsync(new(id, origin.GetLeftPart(UriPartial.Authority), "alice", "test-document",
+                "deposit", inspection.Sha256, [new(boxId, 1, 4, 0, 0)]), nativeBytes);
+            var installed = new byte[nativeBytes.Length];
+            var writes = 0;
+            Task<byte[]> Read(string doc)
+            {
+                Assert.Equal("test-document", doc);
+                return Task.FromResult(installed);
+            }
+            Task Write(string doc, byte[] data)
+            {
+                Assert.Equal("test-document", doc);
+                writes++;
+                installed = data;
+                return Task.CompletedTask;
+            }
+
+            var authority = origin.GetLeftPart(UriPartial.Authority);
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                journal.ResumeAsync(bob, authority, "bob", Read, Write));
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                journal.ResumeAsync(alice, authority, "alice", Read, Write));
+            Assert.True(journal.Exists);
+            Assert.Equal(0, writes); // The independently changed file was preserved.
+            using var backup = new MemoryStream();
+            await journal.ExportOriginalAsync(backup);
+            Assert.Equal(nativeBytes, backup.ToArray());
+
+            installed = nativeBytes;
+            await Assert.ThrowsAsync<HttpRequestException>(() =>
+                journal.ResumeAsync(alice, authority, "alice", Read, Write));
+            Assert.True(journal.Exists);
+            Assert.Equal(1, writes);
+            var reopened = new GaffTransferJournal(scratch.FullName);
+            await reopened.ResumeAsync(alice, authority, "alice", Read, Write);
+            Assert.False(reopened.Exists);
+            Assert.Equal(patchedBytes, installed);
+            Assert.Equal(1, preparations);
+            Assert.Equal(1, writes);
+            Assert.Equal(2, verification);
+        }
+        finally { scratch.Delete(recursive: true); }
         await alice.SignOutAsync();
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await Assert.ThrowsAsync<HttpRequestException>(alice.GetBoxesAsync)).StatusCode);

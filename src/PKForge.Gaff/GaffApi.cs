@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -97,6 +98,107 @@ internal sealed class GaffApi : IDisposable
             await ReadAsync(response, GaffJson.Default.GaffSummary);
     }
 
+    public async Task<GaffGame> InspectSaveAsync(byte[] save)
+    {
+        using var content = BinarySave(save);
+        using var response = await http.PostAsync("/api/save-sessions/inspect", content);
+        var game = await ReadAsync(response, GaffJson.Default.GaffGame);
+        var hash = Convert.ToHexStringLower(SHA256.HashData(save));
+        if (game.Sha256 != hash || game.Generation is < 1 or > 7 ||
+            game.Boxes.Length is < 1 or > 32 || game.Boxes.Any(box => box.Slots.Length is not (20 or 30)))
+            throw new InvalidDataException("Gaff returned an invalid save inspection.");
+        return game;
+    }
+
+    public async Task PrepareTransferAsync(Guid id, string kind, byte[] original, GaffTransferSlot[] slots)
+    {
+        using var content = TransferContent(id, kind, original, slots);
+        using var response = await http.PostAsync("/api/transfers/batch", content);
+        if ((await ReadAsync(response, GaffJson.Default.GaffPreparedTransfer)).Id != id)
+            throw new InvalidDataException("Gaff returned a different transfer ID.");
+    }
+
+    private static ByteArrayContent TransferContent(Guid id, string kind, byte[] original, GaffTransferSlot[] slots)
+    {
+        // The default JSON encoder can expand '+' in Base64 beyond the API's upload limit.
+        // The request contains only GUIDs, numeric slots, a fixed operation, and native save bytes.
+        var request = new GaffTransferRequest(id, kind, original, slots);
+        using var output = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        }))
+            JsonSerializer.Serialize(writer, request, GaffJson.Default.GaffTransferRequest);
+        var content = new ByteArrayContent(output.ToArray());
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        return content;
+    }
+
+    public async Task<byte[]> DownloadTransferAsync(Guid id, bool patched)
+    {
+        using var request = new HttpRequestMessage(patched ? HttpMethod.Post : HttpMethod.Get,
+            $"/api/transfers/{id:D}/" + (patched ? "download" : "original"));
+        if (patched) request.Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentType?.MediaType != "application/octet-stream")
+            throw new InvalidDataException("Gaff returned an invalid transfer download.");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+        return await GaffSave.ReadAsync(stream, deadline.Token);
+    }
+
+    public async Task VerifyTransferAsync(Guid id, byte[] installed)
+    {
+        using var content = BinarySave(installed);
+        using var response = await http.PostAsync($"/api/transfers/{id:D}/verify-linked", content);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task SetPartnerAsync(Guid id)
+    {
+        using var read = await http.GetAsync("/api/pokewalker");
+        var revision = await ReadAsync(read, GaffJson.Default.GaffWalkerRevision);
+        using var response = await http.PostAsJsonAsync("/api/pokewalker/actions", new GaffPartnerAction(
+            "partner", revision.Revision, Guid.NewGuid(), id), GaffJson.Default.GaffPartnerAction);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task<bool> InviteToParkAsync(Guid id)
+    {
+        using var read = await http.GetAsync("/api/pokepark");
+        var park = await ReadAsync(read, GaffJson.Default.GaffParkState);
+        if (park.Residents.Contains(id)) return false;
+        if (park.Residents.Length >= park.ResidentLimit)
+            throw new InvalidOperationException("Poképark is full. Manage the roster from the Gaff website.");
+        using var response = await http.PostAsJsonAsync("/api/pokepark/actions",
+            new GaffParkRoster("roster", park.Revision, Guid.NewGuid(), [.. park.Residents, id]),
+            GaffJson.Default.GaffParkRoster);
+        response.EnsureSuccessStatusCode();
+        return true;
+    }
+
+    public async Task<GaffWalkerState> GetWalkerAsync()
+    {
+        using var response = await http.GetAsync("/api/pokewalker");
+        return await ReadAsync(response, GaffJson.Default.GaffWalkerState);
+    }
+
+    public async Task StartStrollAsync(long revision, Guid pokemonId, int course)
+    {
+        using var response = await http.PostAsJsonAsync("/api/pokewalker/actions",
+            new GaffWalkerStart("start", revision, Guid.NewGuid(), pokemonId, course),
+            GaffJson.Default.GaffWalkerStart);
+        response.EnsureSuccessStatusCode();
+    }
+
+    private static ByteArrayContent BinarySave(byte[] bytes)
+    {
+        var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        return content;
+    }
+
     private static async Task<T> ReadAsync<T>(HttpResponseMessage response, JsonTypeInfo<T> type)
     {
         response.EnsureSuccessStatusCode();
@@ -120,7 +222,33 @@ internal sealed record GaffSummary(Guid Id, string Species, string? Nickname, Ga
 internal sealed record GaffDetails(string FormName, string Origin, string Nature, string Ability,
     string[] Types, string[] Moves, int[] Stats);
 
+internal sealed record GaffGame(string Game, string Trainer, int Generation, string Sha256, GaffGameBox[] Boxes);
+internal sealed record GaffGameBox(string Name, GaffGamePokemon?[] Slots);
+internal sealed record GaffGamePokemon(string Species, string Nickname, int Level, bool IsEgg);
+internal sealed record GaffTransferSlot(Guid BoxId, int Position, long Revision, int GameBox, int GamePosition);
+internal sealed record GaffTransferRequest(Guid Id, string Kind, byte[] Save, GaffTransferSlot[] Items);
+internal sealed record GaffPreparedTransfer(Guid Id);
+internal sealed record GaffWalkerRevision(long Revision);
+internal sealed record GaffPartnerAction(string Action, long Revision, Guid RequestId, Guid PokemonId);
+
+internal sealed record GaffParkState(long Revision, int ResidentLimit, Guid[] Residents);
+internal sealed record GaffParkRoster(string Action, long Revision, Guid RequestId, Guid[] Residents);
+internal sealed record GaffWalkerState(long Revision, GaffWalk? Walk, GaffWalkerCourse[] Courses);
+internal sealed record GaffWalk(string Name, int Steps);
+internal sealed record GaffWalkerCourse(int Index, string Name, bool Unlocked);
+internal sealed record GaffWalkerStart(string Action, long Revision, Guid RequestId, Guid PokemonId, int Course);
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(GaffParkState))]
+[JsonSerializable(typeof(GaffParkRoster))]
+[JsonSerializable(typeof(GaffWalkerState))]
+[JsonSerializable(typeof(GaffWalkerStart))]
+[JsonSerializable(typeof(GaffGame))]
+[JsonSerializable(typeof(GaffTransferRequest))]
+[JsonSerializable(typeof(GaffPreparedTransfer))]
+[JsonSerializable(typeof(GaffWalkerRevision))]
+[JsonSerializable(typeof(GaffPartnerAction))]
+[JsonSerializable(typeof(GaffPendingTransfer))]
 [JsonSerializable(typeof(GaffLogin))]
 [JsonSerializable(typeof(GaffLogout))]
 [JsonSerializable(typeof(GaffAccount))]

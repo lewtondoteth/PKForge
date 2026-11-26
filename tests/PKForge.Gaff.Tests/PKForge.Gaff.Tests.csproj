@@ -9,5 +9,6 @@
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" PrivateAssets="all" />
     <Compile Include="../../src/PKForge.Gaff/GaffApi.cs" />
+    <Compile Include="../../src/PKForge.Gaff/GaffTransferJournal.cs" />
   </ItemGroup>
 </Project>

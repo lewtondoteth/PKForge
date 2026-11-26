@@ -1,4 +1,6 @@
 using Android.App;
+using Android.Content;
+using AndroidUri = Android.Net.Uri;
 using Android.Content.PM;
 using Android.Runtime;
 
@@ -14,4 +16,59 @@ public sealed class MainApplication(nint handle, JniHandleOwnership ownership) :
 [Activity(Theme = "@style/Maui.MainTheme.NoActionBar", MainLauncher = true,
     ConfigurationChanges = ConfigChanges.ScreenSize | ConfigChanges.Orientation | ConfigChanges.UiMode |
         ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density)]
-public sealed class MainActivity : MauiAppCompatActivity;
+public sealed class MainActivity : MauiAppCompatActivity
+{
+    private const int DocumentRequest = 5751;
+    private TaskCompletionSource<AndroidUri?>? pendingDocument;
+    private bool createDocument;
+
+    internal Task<AndroidUri?> PickDocumentAsync(bool create = false)
+    {
+        if (pendingDocument is not null) throw new InvalidOperationException("A document picker is already open.");
+        var completion = new TaskCompletionSource<AndroidUri?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pendingDocument = completion;
+        createDocument = create;
+        using var request = new Intent(create ? Intent.ActionCreateDocument : Intent.ActionOpenDocument);
+        request.AddCategory(Intent.CategoryOpenable);
+        request.SetType(create ? "application/octet-stream" : "*/*");
+        request.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission |
+            ActivityFlags.GrantPersistableUriPermission);
+        if (create) request.PutExtra(Intent.ExtraTitle, "pokemon-gaff-original.sav");
+        try { StartActivityForResult(request, DocumentRequest); }
+        catch
+        {
+            pendingDocument = null;
+            throw;
+        }
+        return completion.Task;
+    }
+
+    protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
+    {
+        base.OnActivityResult(requestCode, resultCode, data);
+        if (requestCode != DocumentRequest || pendingDocument is not { } completion) return;
+        pendingDocument = null;
+        if (resultCode != Result.Ok || data?.Data is not { } document)
+        {
+            completion.TrySetResult(null);
+            return;
+        }
+        try
+        {
+            const ActivityFlags Access = ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission;
+            if (!createDocument)
+            {
+                if ((data.Flags & Access) != Access)
+                    throw new IOException("Choose a writable save. This provider only granted read access.");
+                (ContentResolver ?? throw new IOException("Android storage is unavailable."))
+                    .TakePersistableUriPermission(document, Access);
+            }
+            completion.TrySetResult(document);
+        }
+        catch (Java.Lang.SecurityException error)
+        {
+            completion.TrySetException(new IOException("The provider could not remember access for transfer recovery.", error));
+        }
+        catch (IOException error) { completion.TrySetException(error); }
+    }
+}

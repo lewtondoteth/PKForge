@@ -45,6 +45,7 @@ internal sealed class VaultPage : ContentPage
     private readonly VerticalStackLayout login;
     private readonly ScrollView loginScroll;
     private readonly Grid vault;
+    private readonly GaffTransferJournal transfers = new(Path.Combine(FileSystem.AppDataDirectory, "gaff-transfer"));
     private readonly ActivityIndicator loading = new() { IsVisible = false };
     private GaffApi? api;
     private Uri? activeOrigin;
@@ -64,11 +65,15 @@ internal sealed class VaultPage : ContentPage
         refresh.Clicked += async (_, _) => await RunAsync(RefreshAsync);
         var signOut = new Button { Text = "Sign out" };
         signOut.Clicked += async (_, _) => await RunAsync(SignOutAsync);
+        var transfer = new Button { Text = "Transfer save" };
+        transfer.Clicked += async (_, _) => await RunAsync(TransferAsync);
+        var backup = new Button { Text = "Export pending backup" };
+        backup.Clicked += async (_, _) => await RunAsync(ExportBackupAsync);
         var openWeb = new Button { Text = "Open Gaff website" };
         openWeb.Clicked += async (_, _) => await RunAsync(OpenWebsiteAsync);
         var controls = new FlexLayout
         {
-            Wrap = Microsoft.Maui.Layouts.FlexWrap.Wrap, Children = { refresh, openWeb, signOut },
+            Wrap = Microsoft.Maui.Layouts.FlexWrap.Wrap, Children = { refresh, transfer, backup, openWeb, signOut },
         };
         var boxHeader = new VerticalStackLayout { Spacing = 8, Children = { account, controls, boxPicker } };
         vault = new Grid
@@ -137,6 +142,14 @@ internal sealed class VaultPage : ContentPage
         catch (JsonException)
         {
             status.Text = "The server returned an unexpected response.";
+        }
+        catch (IOException error)
+        {
+            status.Text = error.Message;
+        }
+        catch (InvalidOperationException error)
+        {
+            status.Text = error.Message;
         }
         catch (CryptographicException)
         {
@@ -246,8 +259,167 @@ internal sealed class VaultPage : ContentPage
             if (details.Moves.Length > 0) lines.Add("Moves  " + string.Join(", ", details.Moves));
             lines.AddRange(StatNames.Zip(details.Stats, (name, value) => $"{name}  {value}"));
         }
-        await DisplayAlertAsync(summary.Nickname is { Length: > 0 } nickname ? nickname : summary.Species,
-            string.Join("\n", lines), "Close");
+        var title = summary.Nickname is { Length: > 0 } nickname ? nickname : summary.Species;
+        if (pokemon.IsEgg)
+        {
+            await DisplayAlertAsync(title, string.Join("\n", lines), "Close");
+            return;
+        }
+        if (!await DisplayAlertAsync(title, string.Join("\n", lines), "Companion actions", "Close")) return;
+        switch (await DisplayActionSheetAsync(title, "Cancel", null,
+                     "Set as partner", "Invite to Poképark", "Start a stroll"))
+        {
+            case "Set as partner":
+                await api.SetPartnerAsync(pokemon.Id);
+                status.Text = title + " is your Gaff partner.";
+                break;
+            case "Invite to Poképark":
+                status.Text = await api.InviteToParkAsync(pokemon.Id)
+                    ? title + " joined Poképark." : title + " is already a resident.";
+                break;
+            case "Start a stroll":
+                var walker = await api.GetWalkerAsync();
+                if (walker.Walk is { } active)
+                {
+                    status.Text = $"{active.Name} is already walking ({active.Steps} steps).";
+                    break;
+                }
+                var course = await ChooseAsync("Pokéwalker course", walker.Courses.Where(course => course.Unlocked)
+                    .Select(course => new Choice(course.Index, course.Name)).ToArray());
+                if (course is { } courseId)
+                {
+                    await api.StartStrollAsync(walker.Revision, pokemon.Id, courseId);
+                    status.Text = title + " started a stroll.";
+                }
+                break;
+        }
+    }
+
+    private async Task TransferAsync()
+    {
+        if (api is null || activeOrigin is null) return;
+        var origin = activeOrigin.GetLeftPart(UriPartial.Authority);
+        if (transfers.Exists)
+        {
+            if (!await DisplayAlertAsync("Pending transfer", "Resume the saved transfer. Close the game or emulator first.",
+                    "Resume", "Cancel")) return;
+            await transfers.ResumeAsync(api, origin, account.Text, ReadDocumentAsync, WriteDocumentAsync);
+            await RefreshAsync();
+            status.Text = "Transfer verified.";
+            return;
+        }
+        var activity = Platform.CurrentActivity as MainActivity ?? throw new IOException("Android storage is unavailable.");
+        var document = await activity.PickDocumentAsync();
+        if (document is null) return;
+        var location = document.ToString() ?? throw new IOException("The save location is invalid.");
+        var bytes = await ReadDocumentAsync(location);
+        var game = await api.InspectSaveAsync(bytes);
+
+        var direction = await DisplayActionSheetAsync(game.Game + " · " + game.Trainer, "Cancel", null,
+            "Deposit to Vault", "Withdraw into save");
+        if (direction is not ("Deposit to Vault" or "Withdraw into save")) return;
+        var deposit = direction == "Deposit to Vault";
+        var boxIndex = boxPicker.SelectedIndex;
+        if (boxIndex < 0 || boxIndex >= boxes.Length) throw new InvalidDataException("Choose a Vault box first.");
+        var box = boxes[boxIndex];
+        var gameBox = await ChooseAsync("Game PC box", game.Boxes.Select((entry, index) => new Choice(index,
+            $"{index + 1}. {entry.Name}")).ToArray());
+        if (gameBox is null) return;
+
+        var gameSlots = game.Boxes[gameBox.Value].Slots.Select((mon, index) => (mon, index))
+            .Where(entry => deposit ? entry.mon is not null : entry.mon is null)
+            .Select(entry => new Choice(entry.index, $"{entry.index + 1}. " + (entry.mon?.Nickname is { Length: > 0 } name ? name :
+                entry.mon?.Species ?? "Empty slot"))).ToList();
+        var vaultSlots = box.Slots.Select((mon, index) => (mon, index))
+            .Where(entry => deposit ? entry.mon is null : entry.mon is not null)
+            .Select(entry => new Choice(entry.index, $"{entry.index + 1}. " + (entry.mon?.Nickname is { Length: > 0 } name ? name :
+                entry.mon?.Name ?? "Empty slot"))).ToList();
+        if (gameSlots.Count == 0 || vaultSlots.Count == 0)
+        {
+            status.Text = "One of the boxes has no eligible slots.";
+            return;
+        }
+        var slots = new List<GaffTransferSlot>();
+        do
+        {
+            var gameSlot = await ChooseAsync(deposit ? "Pokémon to deposit" : "Empty game slot",
+                !deposit && game.Generation <= 2 ? [gameSlots[0]] : [.. gameSlots]);
+            if (gameSlot is null) break;
+            var destination = await ChooseAsync(deposit ? "Empty Vault slot" : "Pokémon to withdraw", [.. vaultSlots]);
+            if (destination is null) break;
+            slots.Add(new(box.Id, destination.Value + 1, box.Revision, gameBox.Value, gameSlot.Value));
+            gameSlots.RemoveAll(slot => slot.Index == gameSlot.Value);
+            vaultSlots.RemoveAll(slot => slot.Index == destination.Value);
+        } while (gameSlots.Count != 0 && vaultSlots.Count != 0 &&
+            await DisplayAlertAsync("Transfer batch", $"{slots.Count} staged.", "Add another", "Review"));
+        if (slots.Count == 0 || !await DisplayAlertAsync($"Apply {slots.Count} change(s)?",
+                "Close the game or emulator. Gaff keeps the original, checks the live file, and verifies the write before changing the Vault.",
+                "Apply", "Cancel")) return;
+        await transfers.CreateAsync(new(Guid.NewGuid(), origin, account.Text, location,
+            deposit ? "deposit" : "withdraw", game.Sha256, [.. slots]), bytes);
+        await transfers.ResumeAsync(api, origin, account.Text, ReadDocumentAsync, WriteDocumentAsync);
+        await RefreshAsync();
+        status.Text = "Transfer verified.";
+    }
+
+    private sealed record Choice(int Index, string Label);
+
+    private async Task<int?> ChooseAsync(string title, Choice[] choices)
+    {
+        if (choices.Length == 0)
+        {
+            status.Text = "This box has no available entries.";
+            return null;
+        }
+        var selected = await DisplayActionSheetAsync(title, "Cancel", null, choices.Select(choice => choice.Label).ToArray());
+        return choices.FirstOrDefault(choice => choice.Label == selected)?.Index;
+    }
+
+    private async Task ExportBackupAsync()
+    {
+        if (!transfers.Exists || activeOrigin is null)
+        {
+            status.Text = "There is no pending transfer.";
+            return;
+        }
+        var pending = await transfers.LoadAsync();
+        if (pending.Origin != activeOrigin.GetLeftPart(UriPartial.Authority) || pending.Account != account.Text)
+            throw new InvalidDataException("Sign in to the account and server that started this transfer.");
+        var activity = Platform.CurrentActivity as MainActivity ?? throw new IOException("Android storage is unavailable.");
+        var document = await activity.PickDocumentAsync(create: true);
+        if (document is null) return;
+        if (document.ToString() == pending.Document) throw new IOException("Export to a different file.");
+        await using var output = Resolver.OpenOutputStream(document, "rwt") ?? throw new IOException("Could not create the backup.");
+        await transfers.ExportOriginalAsync(output);
+        status.Text = "Original save exported.";
+    }
+
+    private static Android.Content.ContentResolver Resolver =>
+        Platform.CurrentActivity?.ContentResolver ?? throw new IOException("Android storage is unavailable.");
+
+    private static async Task<byte[]> ReadDocumentAsync(string document)
+    {
+        try
+        {
+            using var uri = Android.Net.Uri.Parse(document) ?? throw new IOException("The save location is invalid.");
+            await using var input = Resolver.OpenInputStream(uri) ?? throw new IOException("Could not read the save.");
+            return await GaffSave.ReadAsync(input);
+        }
+        catch (Java.Lang.SecurityException error) { throw new IOException("Android revoked access to this save.", error); }
+        catch (Java.IO.IOException error) { throw new IOException("Could not read the save.", error); }
+    }
+
+    private static async Task WriteDocumentAsync(string document, byte[] bytes)
+    {
+        try
+        {
+            using var uri = Android.Net.Uri.Parse(document) ?? throw new IOException("The save location is invalid.");
+            await using var output = Resolver.OpenOutputStream(uri, "rwt") ?? throw new IOException("Could not write the save.");
+            await output.WriteAsync(bytes);
+            await output.FlushAsync();
+        }
+        catch (Java.Lang.SecurityException error) { throw new IOException("Android revoked write access. The backup is available.", error); }
+        catch (Java.IO.IOException error) { throw new IOException("Could not write the save. The backup is available.", error); }
     }
 
     private async Task OpenWebsiteAsync()
