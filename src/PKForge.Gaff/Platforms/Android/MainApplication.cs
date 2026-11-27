@@ -42,6 +42,7 @@ public sealed class MainActivity : MauiAppCompatActivity
 
     internal Task<AndroidUri?> PickDocumentAsync(bool create = false, bool folder = false)
     {
+        GaffSaveAccess.Require();
         if (pendingDocument is not null) throw new InvalidOperationException("A document picker is already open.");
         var completion = new TaskCompletionSource<AndroidUri?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pendingDocument = completion;
@@ -70,7 +71,7 @@ public sealed class MainActivity : MauiAppCompatActivity
         base.OnActivityResult(requestCode, resultCode, data);
         if (requestCode != DocumentRequest || pendingDocument is not { } completion) return;
         pendingDocument = null;
-        if (resultCode != Result.Ok || data?.Data is not { } document)
+        if (!GaffSaveAccess.Enabled || resultCode != Result.Ok || data?.Data is not { } document)
         {
             completion.TrySetResult(null);
             return;

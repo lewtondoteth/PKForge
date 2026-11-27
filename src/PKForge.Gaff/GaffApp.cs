@@ -11,6 +11,16 @@ public sealed class GaffApp : Application
     protected override Window CreateWindow(IActivationState? activationState) => new(new VaultPage());
 }
 
+internal static class GaffSaveAccess
+{
+    internal static bool Enabled => false;
+
+    internal static void Require()
+    {
+        if (!Enabled) throw new IOException("Game save access is paused.");
+    }
+}
+
 internal sealed class VaultPage : ContentPage
 {
     private const string SessionKey = "gaff.session.v1";
@@ -48,6 +58,8 @@ internal sealed class VaultPage : ContentPage
     private readonly ScrollView loginScroll;
     private readonly Grid vault;
     private readonly GaffTransferJournal transfers = new(Path.Combine(FileSystem.AppDataDirectory, "gaff-transfer"));
+    private readonly Button transfer = new() { Text = "Transfer save" };
+    private readonly Button backup = new() { Text = "Export pending backup" };
     private readonly ActivityIndicator loading = new() { IsVisible = false };
     private readonly GaffSessionCache cache = new(Path.Combine(FileSystem.AppDataDirectory, "gaff-vault.cache"));
     private GaffSavedSession? savedSession;
@@ -80,10 +92,10 @@ internal sealed class VaultPage : ContentPage
         refresh.Clicked += async (_, _) => await RunAsync(RefreshAsync);
         var signOut = new Button { Text = "Sign out" };
         signOut.Clicked += async (_, _) => await RunAsync(SignOutAsync);
-        var transfer = new Button { Text = "Transfer save" };
         transfer.Clicked += async (_, _) => await RunAsync(TransferAsync);
-        var backup = new Button { Text = "Export pending backup" };
         backup.Clicked += async (_, _) => await RunAsync(ExportBackupAsync);
+        transfer.IsVisible = GaffSaveAccess.Enabled;
+        backup.IsVisible = GaffSaveAccess.Enabled;
         var openWeb = new Button { Text = "Open Gaff website" };
         openWeb.Clicked += async (_, _) => await RunAsync(() => OpenWebsiteAsync());
         var park = new Button { Text = "Poképark" };
@@ -696,6 +708,7 @@ internal sealed class VaultPage : ContentPage
 
     private async Task TransferAsync()
     {
+        GaffSaveAccess.Require();
         if (api is null || activeOrigin is null || !RequireOnline()) return;
         var origin = activeOrigin.GetLeftPart(UriPartial.Authority);
         if (transfers.Exists)
@@ -764,6 +777,7 @@ internal sealed class VaultPage : ContentPage
 
     private async Task<Android.Net.Uri?> ChooseSaveAsync()
     {
+        GaffSaveAccess.Require();
         var activity = Platform.CurrentActivity as MainActivity ?? throw new IOException("Android storage is unavailable.");
         using var folder = Android.Net.Uri.Parse(Preferences.Default.Get(SaveFolderPreference, ""));
         var options = folder?.Scheme == "content"
@@ -780,7 +794,11 @@ internal sealed class VaultPage : ContentPage
         if (tree is null) return null;
 
         var resolver = Resolver;
-        var documents = await Task.Run(() => GaffSaveLibrary.Scan(resolver, tree));
+        var documents = await Task.Run(() =>
+        {
+            GaffSaveAccess.Require();
+            return GaffSaveLibrary.Scan(resolver, tree);
+        });
         Preferences.Default.Set(SaveFolderPreference, tree.ToString()!);
         if (documents.Length == 0)
         {
@@ -808,6 +826,7 @@ internal sealed class VaultPage : ContentPage
 
     private async Task ExportBackupAsync()
     {
+        GaffSaveAccess.Require();
         if (!RequireOnline()) return;
         if (!transfers.Exists || activeOrigin is null)
         {
@@ -820,6 +839,7 @@ internal sealed class VaultPage : ContentPage
         var activity = Platform.CurrentActivity as MainActivity ?? throw new IOException("Android storage is unavailable.");
         var document = await activity.PickDocumentAsync(create: true);
         if (document is null) return;
+        GaffSaveAccess.Require();
         if (document.ToString() == pending.Document) throw new IOException("Export to a different file.");
         await using var output = Resolver.OpenOutputStream(document, "rwt") ?? throw new IOException("Could not create the backup.");
         await transfers.ExportOriginalAsync(output);
@@ -831,6 +851,7 @@ internal sealed class VaultPage : ContentPage
 
     private static async Task<byte[]> ReadDocumentAsync(string document)
     {
+        GaffSaveAccess.Require();
         try
         {
             using var uri = Android.Net.Uri.Parse(document) ?? throw new IOException("The save location is invalid.");
@@ -843,6 +864,7 @@ internal sealed class VaultPage : ContentPage
 
     private static async Task WriteDocumentAsync(string document, byte[] bytes)
     {
+        GaffSaveAccess.Require();
         try
         {
             using var uri = Android.Net.Uri.Parse(document) ?? throw new IOException("The save location is invalid.");

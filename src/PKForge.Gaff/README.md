@@ -1,10 +1,12 @@
 # Pokémon Gaff Android preview
 
-Open the native Vault with a Pokémon Gaff account and tap a Pokémon for its form, origin, nature, ability, types, moves and stats. Use **Transfer save** to batch deposits or withdrawals. Choose one file or grant access to a game folder to list writable raw saves and Checkpoint exports. Gaff remembers the folder and verifies each selected format before staging any changes.
+Open the native Vault with a Pokémon Gaff account and tap a Pokémon for its form, origin, nature, ability, types, moves and stats.
 
 Choose a Vault Pokémon to invite it into Poképark, assign it as your partner, or start a Pokéwalker course. Poképark has a Living Poképark view, resident care, brushing and racing, and the server journal and bonds. **Open full Poképark** opens the full map and its other activities in the browser. Pokéwalker supports clock-based strolls, the phone step counter when available, Radar, Dowsing and homecoming. The Android launcher lists five **Gaff Native** widgets. Pick a Vault Egg to follow its progress in the Egg widget. Open the Gaff website for Adventures, Rewards, Secret Gifts and Randomizer. Your browser uses its own sign-in.
 
 The preview uses package ID `app.pokemongaff.preview` and installs alongside both PKForge and the existing Gaff Android app. The app requires HTTPS, validates hostnames and certificates, and refuses API redirects. Enable **Keep me signed in on this device** to reopen the last synced Vault and previously viewed companion summaries offline. Android secure storage holds the renewable session ticket and the key for the encrypted snapshot. The app binds the snapshot to the server origin and account, clears it on sign-out or session rejection, and requires a successful refresh before offline users can resume transfers or companion actions.
+
+Game save access is paused in Android releases. Existing recovery files stay on the device.
 
 ### Transfer recovery
 
