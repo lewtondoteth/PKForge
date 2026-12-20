@@ -1,6 +1,6 @@
 # Pokémon Gaff Android preview
 
-Open the native Vault with a Pokémon Gaff account and tap a Pokémon for its form, origin, nature, ability, types, moves and stats.
+Open the native Vault with a Pokémon Gaff account. Boxes retain their actual slot positions and capacity. Tap a Pokémon for its form, origin, nature, ability, types, moves and stats. The client loads the exact form and shiny PNG from the authenticated Gaff artwork endpoint. Missing artwork and offline boxes use named slots. The Gaff logo is copied unchanged from `web/public/pokemon-gaff-logo.webp` in the Pokémon Gaff repository.
 
 Choose a Vault Pokémon to invite it into Poképark, assign it as your partner, or start a Pokéwalker course. Poképark has a Living Poképark view, resident care, brushing and racing, and the server journal and bonds. **Open full Poképark** opens the full map and its other activities in the browser. Pokéwalker supports clock-based strolls, the phone step counter when available, Radar, Dowsing and homecoming. The Android launcher lists five **Gaff Native** widgets. Pick a Vault Egg to follow its progress in the Egg widget. Open the Gaff website for Adventures, Rewards, Secret Gifts and Randomizer. Your browser uses its own sign-in.
 

@@ -20,6 +20,17 @@ public sealed class MainActivity : MauiAppCompatActivity
 {
     internal const string WidgetDestination = "gaff.widget.destination";
 
+    protected override void OnCreate(Android.OS.Bundle? savedInstanceState)
+    {
+        base.OnCreate(savedInstanceState);
+        if (Window is { } window &&
+            AndroidX.Core.View.WindowCompat.GetInsetsController(window, window.DecorView) is { } bars)
+        {
+            bars.AppearanceLightStatusBars = false;
+            bars.AppearanceLightNavigationBars = false;
+        }
+    }
+
     internal string? TakeWidgetDestination()
     {
         var destination = Intent?.GetStringExtra(WidgetDestination);
