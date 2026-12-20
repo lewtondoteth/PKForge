@@ -15,5 +15,5 @@
       <data android:scheme="https" />
     </intent>
   </queries>
-  <application android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="false" />
+  <application android:icon="@drawable/gaff_logo" android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="false" />
 </manifest>

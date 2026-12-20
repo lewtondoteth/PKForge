@@ -6,13 +6,14 @@
     <SingleProject>true</SingleProject>
     <ApplicationId>app.pokemongaff.preview</ApplicationId>
     <ApplicationTitle>Pokémon Gaff</ApplicationTitle>
-    <ApplicationVersion>8</ApplicationVersion>
-    <ApplicationDisplayVersion>0.2.6</ApplicationDisplayVersion>
+    <ApplicationVersion>9</ApplicationVersion>
+    <ApplicationDisplayVersion>0.2.7</ApplicationDisplayVersion>
     <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.20" />
+    <AndroidResource Include="Platforms/Android/Resources/drawable-nodpi/gaff_logo.webp" Link="Resources/drawable-nodpi/gaff_logo.webp" />
     <AndroidResource Include="../PKForge.App/Platforms/Android/Resources/drawable-nodpi/partner_widget_preview_image.png" Link="Resources/drawable-nodpi/partner_widget_preview_image.png" />
     <AndroidResource Include="../PKForge.App/Platforms/Android/Resources/drawable-nodpi/pokepark_widget_initial_image.png" Link="Resources/drawable-nodpi/pokepark_widget_initial_image.png" />
     <AndroidResource Include="../PKForge.App/Platforms/Android/Resources/drawable-nodpi/walker_widget_preview_image.png" Link="Resources/drawable-nodpi/walker_widget_preview_image.png" />

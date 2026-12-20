@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -8,6 +9,8 @@ namespace PKForge.Gaff;
 
 public sealed class GaffApp : Application
 {
+    public GaffApp() => UserAppTheme = AppTheme.Dark;
+
     protected override Window CreateWindow(IActivationState? activationState) => new(new VaultPage());
 }
 
@@ -36,17 +39,30 @@ internal sealed class VaultPage : ContentPage
     private readonly Entry password = new() { Placeholder = "Password", IsPassword = true };
     private readonly Label status = new() { LineBreakMode = LineBreakMode.WordWrap };
     private readonly Label account = new() { FontAttributes = FontAttributes.Bold };
-    private readonly Picker boxPicker = new() { Title = "Choose a vault box" };
+    private readonly Label heading = new() { Text = "Sign in", FontSize = 26, FontAttributes = FontAttributes.Bold,
+        TextColor = Color.FromArgb("#D4FC58"), VerticalOptions = LayoutOptions.Center };
+    private readonly Picker boxPicker = new() { Title = "Choose a Gaff box", TextColor = Colors.White };
+    private readonly Label boxCapacity = new() { TextColor = Color.FromArgb("#B7C7DF") };
+    private CancellationTokenSource? artworkRequest;
     private readonly CollectionView list = new()
     {
         SelectionMode = SelectionMode.Single,
+        ItemsLayout = new GridItemsLayout(6, ItemsLayoutOrientation.Vertical) { HorizontalItemSpacing = 4, VerticalItemSpacing = 4 },
         ItemTemplate = new DataTemplate(() =>
         {
-            var label = new Label { Padding = new Thickness(8, 12), FontSize = 17 };
-            label.SetBinding(Label.TextProperty, Binding.Create(static (VaultRow row) => row.Title));
-            return label;
+            var image = new Image { HeightRequest = 46, Aspect = Aspect.AspectFit };
+            image.SetBinding(Image.SourceProperty, Binding.Create(static (VaultRow row) => row.Art));
+            var label = new Label { FontSize = 11, TextColor = Colors.White,
+                HorizontalTextAlignment = TextAlignment.Center, LineBreakMode = LineBreakMode.TailTruncation };
+            label.SetBinding(Label.TextProperty, Binding.Create(static (VaultRow row) => row.Caption));
+            var tile = new Border { Stroke = Color.FromArgb("#394D72"), StrokeThickness = 1,
+                Padding = new Thickness(2), MinimumHeightRequest = 72,
+                Content = new VerticalStackLayout { Spacing = 2, Children = { image, label } } };
+            tile.SetBinding(BackgroundColorProperty, Binding.Create(static (VaultRow row) => row.Background));
+            tile.SetBinding(SemanticProperties.DescriptionProperty, Binding.Create(static (VaultRow row) => row.Title));
+            return tile;
         }),
-        EmptyView = new Label { Text = "This box is empty.", Margin = new Thickness(8, 12) },
+        EmptyView = new Label { Text = "No boxes available.", Margin = new Thickness(8, 12), TextColor = Colors.White },
     };
     private readonly Grid layout = new()
     {
@@ -75,6 +91,15 @@ internal sealed class VaultPage : ContentPage
     public VaultPage()
     {
         Title = "Pokémon Gaff";
+        BackgroundColor = Color.FromArgb("#0B1122");
+        account.TextColor = Colors.White;
+        status.TextColor = Color.FromArgb("#B7C7DF");
+        foreach (var entry in new[] { server, username, password })
+        {
+            entry.TextColor = Colors.White;
+            entry.PlaceholderColor = Color.FromArgb("#B7C7DF");
+            entry.BackgroundColor = Color.FromArgb("#223353");
+        }
         server.Text = Preferences.Default.Get(OriginPreference, ConfiguredOrigin ?? "");
         var signIn = new Button { Text = "Sign in" };
         signIn.Clicked += async (_, _) => { await RunAsync(SignInAsync); await OpenWidgetAsync(); };
@@ -83,7 +108,7 @@ internal sealed class VaultPage : ContentPage
         remembered.Toggled += (_, args) => rememberSession = args.Value;
         var persistence = new HorizontalStackLayout
         {
-            Spacing = 8, Children = { remembered, new Label { Text = "Keep me signed in on this device",
+            Spacing = 8, Children = { remembered, new Label { Text = "Keep me signed in on this device", TextColor = Colors.White,
                 VerticalOptions = LayoutOptions.Center } },
         };
         login = new VerticalStackLayout { Spacing = 8, Children = { server, username, password, persistence, signIn } };
@@ -106,7 +131,15 @@ internal sealed class VaultPage : ContentPage
         {
             Wrap = Microsoft.Maui.Layouts.FlexWrap.Wrap, Children = { refresh, transfer, park, walker, backup, openWeb, signOut },
         };
-        var boxHeader = new VerticalStackLayout { Spacing = 8, Children = { account, controls, boxPicker } };
+        foreach (var button in new[] { signIn, refresh, signOut, park, walker, openWeb, transfer, backup })
+        {
+            button.BackgroundColor = Color.FromArgb("#223353");
+            button.TextColor = Colors.White;
+            button.Margin = new Thickness(0, 0, 4, 4);
+        }
+        signIn.BackgroundColor = Color.FromArgb("#D4FC58");
+        signIn.TextColor = Color.FromArgb("#101523");
+        var boxHeader = new VerticalStackLayout { Spacing = 8, Children = { account, controls, boxPicker, boxCapacity } };
         vault = new Grid
         {
             RowDefinitions = [new(GridLength.Auto), new(GridLength.Star)], RowSpacing = 8,
@@ -118,12 +151,12 @@ internal sealed class VaultPage : ContentPage
         list.SelectionChanged += async (_, selection) =>
         {
             list.SelectedItem = null;
-            if (selection.CurrentSelection.FirstOrDefault() is VaultRow row)
-                await RunAsync(() => InspectAsync(row.Pokemon));
+            if (selection.CurrentSelection.FirstOrDefault() is VaultRow { Pokemon: { } pokemon })
+                await RunAsync(() => InspectAsync(pokemon));
         };
 
-        var title = new Label { Text = "Pokémon Gaff", FontSize = 30, FontAttributes = FontAttributes.Bold };
-        layout.Add(title);
+        var brand = new Image { Source = "gaff_logo.webp", WidthRequest = 74, HeightRequest = 66, Aspect = Aspect.AspectFit };
+        layout.Add(new HorizontalStackLayout { Spacing = 12, Children = { brand, heading } });
         var statusLine = new Grid
         {
             ColumnDefinitions = [new(GridLength.Auto), new(GridLength.Star)], ColumnSpacing = 6,
@@ -134,7 +167,7 @@ internal sealed class VaultPage : ContentPage
         loginScroll = new ScrollView { Content = login };
         layout.Add(loginScroll, 0, 2);
         layout.Add(vault, 0, 2);
-        layout.Add(new Label { Text = "Android preview based on the PKForge project", FontSize = 12 }, 0, 3);
+        layout.Add(new Label { Text = "PKForge Android preview", FontSize = 12, TextColor = Color.FromArgb("#B7C7DF") }, 0, 3);
         Content = layout;
         Loaded += RestoreOnLoad;
     }
@@ -324,6 +357,7 @@ internal sealed class VaultPage : ContentPage
         GaffWidgetProvider.SetSession(origin, connection.GetTicket());
         username.Text = "";
         loginScroll.IsVisible = false;
+        heading.Text = "The Gaff";
         vault.IsVisible = true;
         BindBoxes();
     }
@@ -405,18 +439,56 @@ internal sealed class VaultPage : ContentPage
     private void BindBoxes(Guid? selected = null)
     {
         boxPicker.SelectedIndex = -1;
-        boxPicker.ItemsSource = boxes.Select(box => box.Name).ToArray();
-        if (boxes.Length == 0) return;
+        boxPicker.ItemsSource = boxes.Select(box => $"{box.Name} · {box.Slots.Count(slot => slot is not null)}/{box.Slots.Length}").ToArray();
+        if (boxes.Length == 0) { ShowBox(); return; }
         boxPicker.SelectedIndex = Math.Max(0, Array.FindIndex(boxes, box => box.Id == selected));
     }
 
     private void ShowBox()
     {
+        artworkRequest?.Cancel();
+        artworkRequest = null;
         int index = boxPicker.SelectedIndex;
-        list.ItemsSource = index >= 0 && index < boxes.Length
-            ? boxes[index].Slots.Select((pokemon, slot) => (pokemon, slot))
-                .Where(entry => entry.pokemon is not null).Select(entry => new VaultRow(entry.slot + 1, entry.pokemon!)).ToArray()
-            : null;
+        var box = index >= 0 && index < boxes.Length ? boxes[index] : null;
+        boxCapacity.Text = box is null ? "No box selected" : offline ? "Offline · last synced box" :
+            box.Slots.All(slot => slot is null) ? "Empty box" : "";
+        boxCapacity.IsVisible = boxCapacity.Text.Length > 0;
+        var rows = box?.Slots.Select((pokemon, slot) => new VaultRow(slot + 1, pokemon)).ToArray() ?? [];
+        list.ItemsSource = rows;
+        if (!offline && api is { } connection && rows.Length > 0)
+        {
+            artworkRequest = new CancellationTokenSource();
+            _ = LoadArtworkAsync(connection, rows, artworkRequest);
+        }
+    }
+
+    private async Task LoadArtworkAsync(GaffApi connection, VaultRow[] rows, CancellationTokenSource request)
+    {
+        try
+        {
+            await Parallel.ForEachAsync(rows.Where(row => row.Pokemon is not null),
+                new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = request.Token },
+                async (row, cancel) =>
+                {
+                    try
+                    {
+                        var bytes = await connection.GetPokemonArtAsync(row.Pokemon!, cancel);
+                        if (bytes is null) return;
+                        await MainThread.InvokeOnMainThreadAsync(() =>
+                        {
+                            if (artworkRequest == request && api == connection && !offline)
+                                row.SetArt(bytes);
+                        });
+                    }
+                    catch (Exception error) when (error is HttpRequestException or IOException or ObjectDisposedException) { }
+                });
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            if (artworkRequest == request) artworkRequest = null;
+            request.Dispose();
+        }
     }
 
     private async Task InspectAsync(GaffPokemon pokemon)
@@ -425,8 +497,8 @@ internal sealed class VaultPage : ContentPage
         if (offline)
         {
             status.Text = "Offline · last synced Vault";
-            await DisplayAlertAsync(pokemon.Nickname ?? pokemon.Name,
-                $"Level {pokemon.Level}" + (pokemon.Shiny ? " · Shiny" : ""), "Close");
+            await DisplayAlertAsync(pokemon.IsEgg ? "Egg" : pokemon.Nickname ?? pokemon.Name,
+                pokemon.IsEgg ? "Last synced Egg" : $"Level {pokemon.Level}" + (pokemon.Shiny ? " · Shiny" : ""), "Close");
             return;
         }
         var summary = await api.GetSummaryAsync(pokemon.Id);
@@ -907,6 +979,8 @@ internal sealed class VaultPage : ContentPage
         GaffWidgetProvider.SetSession(null, null);
         GaffStepService.Track(false);
         offline = false;
+        artworkRequest?.Cancel();
+        artworkRequest = null;
         api?.Dispose();
         api = null;
         activeOrigin = null;
@@ -917,15 +991,26 @@ internal sealed class VaultPage : ContentPage
         list.ItemsSource = null;
         account.Text = "";
         vault.IsVisible = false;
+        heading.Text = "Sign in";
         loginScroll.IsVisible = true;
     }
 
-    internal sealed record VaultRow(int Slot, GaffPokemon Pokemon)
+    internal sealed class VaultRow(int slot, GaffPokemon? pokemon) : INotifyPropertyChanged
     {
-        private string Name => Pokemon.IsEgg ? "Egg" : string.IsNullOrWhiteSpace(Pokemon.Nickname)
-            ? Pokemon.Name : Pokemon.Nickname;
-
-        public string Title => $"{Slot}.  {Name}   Lv. {Pokemon.Level}" +
-            (Pokemon.Shiny ? "  ✨" : "") + (Pokemon.Favorite ? "  ♥" : "");
+        public GaffPokemon? Pokemon { get; } = pokemon;
+        private string Name => Pokemon is null ? "Empty" : Pokemon.IsEgg ? "Egg" :
+            string.IsNullOrWhiteSpace(Pokemon.Nickname) ? Pokemon.Name : Pokemon.Nickname;
+        public string Caption => Pokemon is null ? slot.ToString() : Name;
+        public string Title => $"Slot {slot} · {Name}" + (Pokemon is { IsEgg: false } ? $" · Level {Pokemon.Level}" : "") +
+            (Pokemon?.Shiny == true ? " · Shiny" : "") + (Pokemon?.Favorite == true ? " · Favorite" : "");
+        public Color Background => Color.FromArgb(Pokemon is null ? "#0B1122" : "#223353");
+        private ImageSource? art;
+        public ImageSource? Art => art;
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public void SetArt(byte[] bytes)
+        {
+            art = ImageSource.FromStream(() => new MemoryStream(bytes, writable: false));
+            PropertyChanged?.Invoke(this, new(nameof(Art)));
+        }
     }
 }

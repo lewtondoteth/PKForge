@@ -64,7 +64,7 @@ public sealed class GaffApiTests
         server.MapGet("/api/boxes", (HttpContext ctx) => ctx.Request.Cookies["pokemon-gaff.session"] switch
         {
             "alice" => Results.Ok(new[] { new GaffBox(boxId, "Box 1", 4,
-                [null, new(pokemonId, "Pikachu", 21, true, "Sparky", 25, false, false)]) }),
+                [null, new(pokemonId, "Pikachu", 21, true, "Sparky", 25, false, false, 0, 3)]) }),
             "bob" => Results.Ok(Array.Empty<GaffBox>()),
             _ => Results.Unauthorized(),
         });
@@ -73,6 +73,14 @@ public sealed class GaffApiTests
                 ? Results.Ok(new GaffSummary(id, "Pikachu", "Sparky",
                     new("Normal", "Emerald", "Jolly", "Static", ["Electric"], ["Thunder Shock"], [46, 31, 22, 47, 28, 23])))
                 : Results.NotFound());
+        byte[] pokemonArt = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jg1sAAAAASUVORK5CYII=");
+        server.MapGet("/api/collection/art", (HttpContext ctx, int species, int form, bool shiny) =>
+        {
+            if (ctx.Request.Cookies["pokemon-gaff.session"] is null) return Results.Unauthorized();
+            Assert.Equal(25, species);
+            Assert.False(shiny);
+            return form == 0 ? Results.File(pokemonArt, "image/png") : Results.NotFound();
+        });
         Guid? parkRequestId = null;
         var park = new GaffParkState(11, 30, [pokemonId], "Night", null,
             [new(pokemonId.ToString(), "Pikachu", "sleeping", "Happy", "Friendly", 4, true),
@@ -175,6 +183,14 @@ public sealed class GaffApiTests
         Assert.Equal((boxId, 4L), (box.Id, box.Revision));
         Assert.Null(box.Slots[0]);
         Assert.Equal(pokemonId, box.Slots[1]?.Id);
+        var pokemon = Assert.IsType<GaffPokemon>(box.Slots[1]);
+        Assert.Equal((0, 3), (pokemon.Form, pokemon.Format));
+        Assert.Equal(pokemonArt, await alice.GetPokemonArtAsync(pokemon, CancellationToken.None));
+        Assert.Null(await alice.GetPokemonArtAsync(pokemon with { Form = 1 }, CancellationToken.None));
+        Assert.Null(await alice.GetPokemonArtAsync(pokemon with { Form = null }, CancellationToken.None));
+        Assert.Null(await alice.GetPokemonArtAsync(pokemon with { IsEgg = true }, CancellationToken.None));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Assert.ThrowsAsync<HttpRequestException>(
+            () => bob.GetPokemonArtAsync(pokemon, CancellationToken.None))).StatusCode);
         var summary = Assert.IsType<GaffSummary>(await alice.GetSummaryAsync(pokemonId));
         var details = Assert.IsType<GaffDetails>(summary.Details);
         Assert.Equal("Electric", Assert.Single(details.Types));

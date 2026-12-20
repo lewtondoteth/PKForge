@@ -117,6 +117,30 @@ internal sealed class GaffApi : IDisposable
         return await ReadAsync(response, GaffJson.Default.GaffBoxArray);
     }
 
+    public async Task<byte[]?> GetPokemonArtAsync(GaffPokemon pokemon, CancellationToken cancel)
+    {
+        if (pokemon.IsEgg || pokemon.SpeciesId is not > 0 || pokemon.Form is not >= 0) return null;
+        const int limit = 256 * 1024;
+        using var response = await http.GetAsync(
+            $"/api/collection/art?species={pokemon.SpeciesId}&form={pokemon.Form}&shiny={pokemon.Shiny.ToString().ToLowerInvariant()}",
+            HttpCompletionOption.ResponseHeadersRead, cancel);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentType?.MediaType != "image/png" || response.Content.Headers.ContentLength > limit)
+            return null;
+        await using var source = await response.Content.ReadAsStreamAsync(cancel);
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        while (true)
+        {
+            int count = await source.ReadAsync(buffer, cancel);
+            if (count == 0) break;
+            if (output.Length + count > limit) return null;
+            output.Write(buffer, 0, count);
+        }
+        return output.ToArray();
+    }
+
     public async Task<GaffSummary?> GetSummaryAsync(Guid id)
     {
         using var response = await http.GetAsync($"/api/collection/pokemon/{id:D}");
@@ -311,7 +335,7 @@ internal sealed record GaffLogout(bool Confirm);
 internal sealed record GaffAccount(string Username);
 internal sealed record GaffBox(Guid Id, string Name, long Revision, GaffPokemon?[] Slots);
 internal sealed record GaffPokemon(Guid Id, string Name, int Level, bool Favorite, string? Nickname,
-    int? SpeciesId, bool Shiny, bool IsEgg);
+    int? SpeciesId, bool Shiny, bool IsEgg, int? Form = null, int? Format = null);
 internal sealed record GaffSummary(Guid Id, string Species, string? Nickname, GaffDetails? Details);
 internal sealed record GaffDetails(string FormName, string Origin, string Nature, string Ability,
     string[] Types, string[] Moves, int[] Stats);
